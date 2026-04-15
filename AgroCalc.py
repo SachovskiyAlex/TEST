@@ -331,7 +331,7 @@ class AgroCalcApp:
             on_close_callback=self.refresh_reference_data,
             show_sidebar=False,
             show_header=False,
-            show_intro=True,
+            show_intro=False,
         )
         self.agro_view.grid(row=0, column=0, sticky="nsew")
 
