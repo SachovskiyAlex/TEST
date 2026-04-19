@@ -1,10 +1,21 @@
 from __future__ import annotations
 
+import calendar
 import ctypes
+import math
 import os
 import tkinter as tk
 from datetime import datetime
 from tkinter import messagebox, ttk
+
+import requests
+
+try:
+    import tkintermapview
+    from tkintermapview import TkinterMapView
+except ImportError:
+    tkintermapview = None
+    TkinterMapView = None
 
 from db import (
     init_database,
@@ -18,8 +29,10 @@ from db import (
     видалити_препарат,
     видалити_культуру,
     видалити_добриво,
+    видалити_розрахунок_норми,
+    видалити_прогноз_за_id,
+    видалити_фінансовий_розрахунок,
     отримати_історію,
-    отримати_поля,
     отримати_препарати,
     отримати_форсунки,
     отримати_господарства,
@@ -54,6 +67,80 @@ def _safe_float(value, default: float = 0.0) -> float:
         return float(value)
     except (TypeError, ValueError):
         return default
+
+
+def _haversine_distance_m(point_a: tuple[float, float], point_b: tuple[float, float]) -> float:
+    lat1, lon1 = map(math.radians, point_a)
+    lat2, lon2 = map(math.radians, point_b)
+    delta_lat = lat2 - lat1
+    delta_lon = lon2 - lon1
+    sin_lat = math.sin(delta_lat / 2)
+    sin_lon = math.sin(delta_lon / 2)
+    arc = sin_lat ** 2 + math.cos(lat1) * math.cos(lat2) * sin_lon ** 2
+    return 2 * 6371008.8 * math.asin(min(1.0, math.sqrt(arc)))
+
+
+def _path_length_m(points: list[tuple[float, float]], closed: bool = False) -> float:
+    if len(points) < 2:
+        return 0.0
+    segments = list(zip(points, points[1:]))
+    if closed and len(points) > 2:
+        segments.append((points[-1], points[0]))
+    return sum(_haversine_distance_m(start, end) for start, end in segments)
+
+
+def _polygon_area_m2(points: list[tuple[float, float]]) -> float:
+    if len(points) < 3:
+        return 0.0
+
+    avg_lat_rad = math.radians(sum(lat for lat, _ in points) / len(points))
+    projected = [
+        (
+            6371008.8 * math.radians(lon) * math.cos(avg_lat_rad),
+            6371008.8 * math.radians(lat),
+        )
+        for lat, lon in points
+    ]
+
+    area = 0.0
+    for index, (x1, y1) in enumerate(projected):
+        x2, y2 = projected[(index + 1) % len(projected)]
+        area += x1 * y2 - x2 * y1
+    return abs(area) / 2
+
+
+def _geocode_location(query: str) -> tuple[float, float] | None:
+    url = "https://nominatim.openstreetmap.org/search"
+    headers = {
+        "User-Agent": "AgroCalcFieldArea/1.0 (desktop field measurement app)",
+        "Accept-Language": "uk,en;q=0.9",
+    }
+    params_variants = [
+        {
+            "q": query,
+            "format": "jsonv2",
+            "limit": 1,
+            "addressdetails": 1,
+        }
+    ]
+    if "україна" not in query.lower() and "ukraine" not in query.lower():
+        params_variants.append(
+            {
+                "q": f"{query}, Україна",
+                "format": "jsonv2",
+                "limit": 1,
+                "addressdetails": 1,
+            }
+        )
+
+    for params in params_variants:
+        response = requests.get(url, params=params, headers=headers, timeout=10)
+        response.raise_for_status()
+        payload = response.json()
+        if payload:
+            return float(payload[0]["lat"]), float(payload[0]["lon"])
+
+    return None
 
 
 def _create_panel(parent, *, bg: str, border: str, padding: tuple[int, int] = (16, 16), grid: dict | None = None):
@@ -165,6 +252,17 @@ class AgroModulesView(tk.Frame):
         self.crop_map: dict[str, int] = {}
         self.fertilizer_map: dict[str, int] = {}
         self.forecast_map: dict[str, int] = {}
+        self.measure_points: list[tuple[float, float]] = []
+        self.measure_markers: list[object] = []
+        self.measure_path = None
+        self.measure_polygon = None
+        self.measure_area_var = tk.StringVar(value="Площа: 0.00 га")
+        self.measure_perimeter_var = tk.StringVar(value="Периметр: 0 м")
+        self.measure_points_var = tk.StringVar(value="Точки: 0")
+        self.measure_hint_var = tk.StringVar(
+            value="Лівою кнопкою миші додайте точки контуру поля на карті."
+        )
+        self.geocode_cache: dict[str, tuple[float, float]] = {}
 
         self.style = ttk.Style(self)
         try:
@@ -319,11 +417,20 @@ class AgroModulesView(tk.Frame):
         self.tab_norms = ttk.Frame(self.content, style="App.TFrame", padding=12)
         self.tab_forecast = ttk.Frame(self.content, style="App.TFrame", padding=12)
         self.tab_finance = ttk.Frame(self.content, style="App.TFrame", padding=12)
+        self.tab_field_area = ttk.Frame(self.content, style="App.TFrame", padding=12)
 
-        for frame in (self.tab_refs, self.tab_dirs, self.tab_norms, self.tab_forecast, self.tab_finance):
+        for frame in (
+            self.tab_refs,
+            self.tab_dirs,
+            self.tab_norms,
+            self.tab_forecast,
+            self.tab_finance,
+            self.tab_field_area,
+        ):
             frame.grid(row=0, column=0, sticky="nsew")
 
         self._build_farms_fields_tab()
+        self._build_field_area_tab()
         self._build_crops_fertilizers_tab()
         self._build_norms_tab()
         self._build_forecast_tab()
@@ -339,6 +446,7 @@ class AgroModulesView(tk.Frame):
         self.section_buttons = {}
         for key, label in [
             ("refs", "Господарства і поля"),
+            ("field_area", "Площа поля"),
             ("dirs", "Культури і добрива"),
             ("norms", "Норми добрив"),
             ("forecast", "Прогноз урожайності"),
@@ -451,6 +559,7 @@ class AgroModulesView(tk.Frame):
     def show_section(self, name: str):
         sections = {
             "refs": self.tab_refs,
+            "field_area": self.tab_field_area,
             "dirs": self.tab_dirs,
             "norms": self.tab_norms,
             "forecast": self.tab_forecast,
@@ -459,6 +568,14 @@ class AgroModulesView(tk.Frame):
         sections[name].tkraise()
         for key, button in self.section_buttons.items():
             button.configure(bg=self.colors["sidebar_active"] if key == name else self.colors["sidebar"])
+
+    def _notify_host_data_changed(self):
+        if callable(self.on_close_callback):
+            self.on_close_callback()
+
+    def _refresh_after_db_change(self):
+        self.refresh_all()
+        self._notify_host_data_changed()
 
     # ------------------------------------------------------------------
     # Tab 1. Farms and fields
@@ -476,22 +593,25 @@ class AgroModulesView(tk.Frame):
         top.pack(fill="x")
         top.columnconfigure(0, weight=1)
         top.columnconfigure(1, weight=1)
+        top.rowconfigure(0, weight=1)
 
         farm_box = self._create_card(top)
         self._add_card_header(farm_box, "Додати господарство", "Назва, код ЄДРПОУ та загальна площа.")
         farm_box.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
         farm_box.columnconfigure(1, weight=1)
+        farm_box.rowconfigure(8, weight=1)
         self.entry_farm_name = self._create_labeled_entry(farm_box, 2, "Назва")
         self.entry_farm_tax_id = self._create_labeled_entry(farm_box, 3, "ЄДРПОУ")
         self.entry_farm_area = self._create_labeled_entry(farm_box, 4, "Загальна площа, га", default="0")
         ttk.Button(farm_box, text="Додати господарство", style="Modern.TButton", command=self.add_farm).grid(
-            row=5, column=0, columnspan=2, sticky="ew", pady=(8, 0)
+            row=9, column=0, columnspan=2, sticky="ew", pady=(12, 0)
         )
 
         field_box = self._create_card(top)
         self._add_card_header(field_box, "Додати поле", "Оберіть господарство, введіть дані поля та вкажіть бонітет.")
         field_box.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
         field_box.columnconfigure(1, weight=1)
+        field_box.rowconfigure(8, weight=1)
         ttk.Label(field_box, text="Господарство", style="Hint.TLabel").grid(row=2, column=0, sticky="w", pady=4, padx=(0, 10))
         self.combo_field_farm = ttk.Combobox(field_box, state="readonly")
         self.combo_field_farm.grid(row=2, column=1, sticky="ew", pady=4)
@@ -500,7 +620,7 @@ class AgroModulesView(tk.Frame):
         self.entry_field_area = self._create_labeled_entry(field_box, 5, "Площа, га")
         self.entry_field_bonitet = self._create_labeled_entry(field_box, 6, "Бонітет", default="100")
         ttk.Button(field_box, text="Додати поле", style="Modern.TButton", command=self.add_field).grid(
-            row=7, column=0, columnspan=2, sticky="ew", pady=(8, 0)
+            row=9, column=0, columnspan=2, sticky="ew", pady=(12, 0)
         )
 
         bottom = ttk.Frame(self.tab_refs, style="App.TFrame")
@@ -524,7 +644,7 @@ class AgroModulesView(tk.Frame):
             ],
         )
         frame.grid(row=1, column=0, sticky="nsew")
-        ttk.Button(farm_tree_box, text="Видалити вибране господарство", command=self.delete_selected_farm).grid(
+        ttk.Button(farm_tree_box, text="Видалити вибране господарство",style="Danger.TButton", command=self.delete_selected_farm).grid(
             row=2, column=0, sticky="ew", pady=(8, 0)
         )
 
@@ -546,9 +666,304 @@ class AgroModulesView(tk.Frame):
             ],
         )
         frame.grid(row=1, column=0, sticky="nsew")
-        ttk.Button(field_tree_box, text="Видалити вибране поле", command=self.delete_selected_field).grid(
+        ttk.Button(field_tree_box, text="Видалити вибране поле",style="Danger.TButton", command=self.delete_selected_field).grid(
             row=2, column=0, sticky="ew", pady=(8, 0)
         )
+
+    def _build_field_area_tab(self):
+        intro = self._create_card(self.tab_field_area)
+        self._add_card_header(
+            intro,
+            "Площа поля",
+            "Вимірюйте площу прямо на карті: ставте точки по контуру поля, а програма автоматично порахує гектари й периметр.",
+        )
+        intro.pack(fill="x", pady=(0, 12))
+
+        body = ttk.Frame(self.tab_field_area, style="App.TFrame")
+        body.pack(fill="both", expand=True)
+        body.columnconfigure(0, weight=0)
+        body.columnconfigure(1, weight=1)
+        body.rowconfigure(0, weight=1)
+
+        controls = self._create_card(body)
+        controls.grid(row=0, column=0, sticky="ns", padx=(0, 10))
+        controls.columnconfigure(1, weight=1)
+        self._add_card_header(
+            controls,
+            "Керування",
+            "Знайдіть потрібну місцевість, наблизьте карту та позначте точки межі поля лівими кліками.",
+        )
+
+        self.entry_map_search = self._create_labeled_entry(controls, 2, "Пошук місця")
+        search_actions = ttk.Frame(controls, style="Panel.TFrame")
+        search_actions.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(2, 10))
+        search_actions.columnconfigure(0, weight=1)
+        search_actions.columnconfigure(1, weight=1)
+        ttk.Button(search_actions, text="Знайти", style="Modern.TButton", command=self.search_field_area_location).grid(
+            row=0, column=0, sticky="ew", padx=(0, 6)
+        )
+        ttk.Button(search_actions, text="Центр України", style="Modern.TButton", command=self.center_field_area_map).grid(
+            row=0, column=1, sticky="ew", padx=(6, 0)
+        )
+
+        self.entry_map_lat = self._create_labeled_entry(controls, 4, "Широта", default="49.0000")
+        self.entry_map_lon = self._create_labeled_entry(controls, 5, "Довгота", default="31.0000")
+        self.entry_map_zoom = self._create_labeled_entry(controls, 6, "Масштаб", default="15")
+        ttk.Button(
+            controls,
+            text="Перейти до координат",
+            style="Modern.TButton",
+            command=self.go_to_field_area_coordinates,
+        ).grid(row=7, column=0, columnspan=2, sticky="ew", pady=(10, 12))
+
+        ttk.Label(controls, text="Шар карти", style="Hint.TLabel").grid(row=8, column=0, sticky="w", pady=4, padx=(0, 10))
+        self.combo_map_style = ttk.Combobox(controls, state="readonly", values=("Карта", "Супутник"))
+        self.combo_map_style.grid(row=8, column=1, sticky="ew", pady=4)
+        self.combo_map_style.set("Карта")
+        self.combo_map_style.bind("<<ComboboxSelected>>", self.change_field_area_map_style)
+
+        summary = self._create_card(controls, bg=self.colors["panel_alt"])
+        summary.grid(row=9, column=0, columnspan=2, sticky="ew", pady=(14, 10))
+        summary.columnconfigure(0, weight=1)
+        self._add_card_header(summary, "Результат", bg=self.colors["panel_alt"])
+        ttk.Label(summary, textvariable=self.measure_area_var, style="ResultText.TLabel").grid(row=1, column=0, sticky="w")
+        ttk.Label(summary, textvariable=self.measure_perimeter_var, style="ResultText.TLabel").grid(row=2, column=0, sticky="w", pady=(6, 0))
+        ttk.Label(summary, textvariable=self.measure_points_var, style="ResultText.TLabel").grid(row=3, column=0, sticky="w", pady=(6, 0))
+        ttk.Label(summary, textvariable=self.measure_hint_var, style="ResultText.TLabel", justify="left", wraplength=320).grid(
+            row=4, column=0, sticky="w", pady=(10, 0)
+        )
+
+        ttk.Label(controls, text="Координати точок", style="Hint.TLabel").grid(row=10, column=0, columnspan=2, sticky="w", pady=(6, 4))
+        self.measure_points_list = tk.Listbox(
+            controls,
+            height=8,
+            bd=1,
+            relief="solid",
+            font=("Segoe UI", 10),
+            activestyle="none",
+        )
+        self.measure_points_list.grid(row=11, column=0, columnspan=2, sticky="ew")
+
+        actions = ttk.Frame(controls, style="Panel.TFrame")
+        actions.grid(row=12, column=0, columnspan=2, sticky="ew", pady=(12, 0))
+        actions.columnconfigure(0, weight=1)
+        actions.columnconfigure(1, weight=1)
+        ttk.Button(actions, text="Скасувати точку", style="Modern.TButton", command=self.undo_field_area_point).grid(
+            row=0, column=0, sticky="ew", padx=(0, 6)
+        )
+        ttk.Button(actions, text="Очистити контур", style="Danger.TButton", command=self.clear_field_area_points).grid(
+            row=0, column=1, sticky="ew", padx=(6, 0)
+        )
+        ttk.Button(
+            controls,
+            text="Підставити площу в поле",
+            style="Modern.TButton",
+            command=self.apply_measured_area_to_field,
+        ).grid(row=13, column=0, columnspan=2, sticky="ew", pady=(12, 0))
+
+        map_box = self._create_card(body)
+        map_box.grid(row=0, column=1, sticky="nsew", padx=(10, 0))
+        map_box.columnconfigure(0, weight=1)
+        map_box.rowconfigure(1, weight=1)
+        self._add_card_header(
+            map_box,
+            "Карта поля",
+            "Лівий клік додає вершину полігону. Для підвантаження тайлів карти потрібен доступ до інтернету.",
+        )
+
+        if TkinterMapView is None:
+            warning = tk.Label(
+                map_box,
+                text="Модуль карти ще не встановлений.\nВстановіть пакет tkintermapview, і вкладка одразу запрацює без додаткових змін у коді.",
+                bg=self.colors["panel"],
+                fg=self.colors["text"],
+                font=("Segoe UI", 12),
+                justify="left",
+            )
+            warning.grid(row=1, column=0, sticky="nsew", pady=(8, 0))
+            self.measure_hint_var.set("Для інтерактивної карти потрібен пакет tkintermapview.")
+            return
+
+        self.field_area_map = TkinterMapView(map_box, width=960, height=620, corner_radius=0)
+        self.field_area_map.grid(row=1, column=0, sticky="nsew", pady=(8, 0))
+        self.change_field_area_map_style()
+        self.field_area_map.set_position(49.0, 31.0)
+        self.field_area_map.set_zoom(6)
+        self.field_area_map.add_left_click_map_command(self.add_field_area_point)
+        self.field_area_map.add_right_click_menu_command(
+            label="Додати точку поля",
+            command=self.add_field_area_point,
+            pass_coords=True,
+        )
+
+    def change_field_area_map_style(self, event=None):
+        if TkinterMapView is None or not hasattr(self, "field_area_map"):
+            return
+
+        if self.combo_map_style.get() == "Супутник":
+            self.field_area_map.set_tile_server(
+                "https://mt0.google.com/vt/lyrs=s&hl=en&x={x}&y={y}&z={z}&s=Ga",
+                max_zoom=22,
+            )
+            return
+
+        self.field_area_map.set_tile_server("https://a.tile.openstreetmap.org/{z}/{x}/{y}.png")
+
+    def search_field_area_location(self):
+        if TkinterMapView is None or not hasattr(self, "field_area_map"):
+            messagebox.showwarning("Увага", "Карта недоступна, поки не встановлено tkintermapview.")
+            return
+
+        query = self.entry_map_search.get().strip()
+        if not query:
+            messagebox.showwarning("Увага", "Введіть адресу, село або громаду для пошуку.")
+            return
+
+        try:
+            cache_key = query.casefold()
+            coordinates = self.geocode_cache.get(cache_key)
+            if coordinates is None:
+                coordinates = _geocode_location(query)
+                if coordinates is not None:
+                    self.geocode_cache[cache_key] = coordinates
+            if not coordinates:
+                raise ValueError("Локацію не знайдено")
+            self.field_area_map.set_position(coordinates[0], coordinates[1])
+            self.field_area_map.set_zoom(15)
+            self.entry_map_lat.delete(0, tk.END)
+            self.entry_map_lat.insert(0, f"{coordinates[0]:.6f}")
+            self.entry_map_lon.delete(0, tk.END)
+            self.entry_map_lon.insert(0, f"{coordinates[1]:.6f}")
+            self.entry_map_zoom.delete(0, tk.END)
+            self.entry_map_zoom.insert(0, "15")
+            self.measure_hint_var.set(f"Карта переміщена до: {query}")
+        except requests.HTTPError as exc:
+            messagebox.showerror("Помилка", f"Сервіс пошуку адрес тимчасово недоступний:\n{exc}")
+        except requests.RequestException as exc:
+            messagebox.showerror("Помилка", f"Не вдалося звернутися до сервісу пошуку:\n{exc}")
+        except Exception as exc:
+            messagebox.showerror("Помилка", f"Не вдалося знайти місце:\n{exc}")
+
+    def center_field_area_map(self):
+        if TkinterMapView is None or not hasattr(self, "field_area_map"):
+            return
+
+        self.field_area_map.set_position(49.0, 31.0)
+        self.field_area_map.set_zoom(6)
+        self.entry_map_lat.delete(0, tk.END)
+        self.entry_map_lat.insert(0, "49.0000")
+        self.entry_map_lon.delete(0, tk.END)
+        self.entry_map_lon.insert(0, "31.0000")
+        self.entry_map_zoom.delete(0, tk.END)
+        self.entry_map_zoom.insert(0, "6")
+        self.measure_hint_var.set("Карту повернуто до огляду України. Далі наблизьте потрібне поле.")
+
+    def go_to_field_area_coordinates(self):
+        if TkinterMapView is None or not hasattr(self, "field_area_map"):
+            messagebox.showwarning("Увага", "Карта недоступна, поки не встановлено tkintermapview.")
+            return
+
+        try:
+            latitude = float(self.entry_map_lat.get().strip().replace(",", "."))
+            longitude = float(self.entry_map_lon.get().strip().replace(",", "."))
+            zoom = int(float(self.entry_map_zoom.get().strip().replace(",", ".")))
+        except ValueError:
+            messagebox.showerror("Помилка", "Перевірте широту, довготу та масштаб.")
+            return
+
+        self.field_area_map.set_position(latitude, longitude)
+        self.field_area_map.set_zoom(max(1, min(19, zoom)))
+        self.measure_hint_var.set(f"Карта переміщена до координат {latitude:.5f}, {longitude:.5f}.")
+
+    def add_field_area_point(self, coordinates_tuple):
+        if TkinterMapView is None or not hasattr(self, "field_area_map"):
+            return
+
+        latitude, longitude = coordinates_tuple
+        self.measure_points.append((float(latitude), float(longitude)))
+        marker = self.field_area_map.set_marker(latitude, longitude, text=str(len(self.measure_points)))
+        self.measure_markers.append(marker)
+        self._refresh_field_area_overlay()
+
+    def undo_field_area_point(self):
+        if not self.measure_points:
+            messagebox.showwarning("Увага", "Поки що немає точок для скасування.")
+            return
+
+        self.measure_points.pop()
+        marker = self.measure_markers.pop()
+        if marker is not None:
+            marker.delete()
+        self._refresh_field_area_overlay()
+
+    def clear_field_area_points(self):
+        for marker in self.measure_markers:
+            if marker is not None:
+                marker.delete()
+        self.measure_markers.clear()
+        self.measure_points.clear()
+        if self.measure_path is not None:
+            self.measure_path.delete()
+            self.measure_path = None
+        if self.measure_polygon is not None:
+            self.measure_polygon.delete()
+            self.measure_polygon = None
+        self._refresh_field_area_overlay()
+
+    def _refresh_field_area_overlay(self):
+        if self.measure_path is not None:
+            self.measure_path.delete()
+            self.measure_path = None
+        if self.measure_polygon is not None:
+            self.measure_polygon.delete()
+            self.measure_polygon = None
+
+        if TkinterMapView is not None and hasattr(self, "field_area_map"):
+            if len(self.measure_points) >= 2:
+                self.measure_path = self.field_area_map.set_path(
+                    self.measure_points,
+                    color=self.colors["accent_alt"],
+                    width=3,
+                )
+            if len(self.measure_points) >= 3:
+                self.measure_polygon = self.field_area_map.set_polygon(
+                    self.measure_points,
+                    fill_color="#7ec8ad",
+                    outline_color=self.colors["accent"],
+                    border_width=3,
+                    name="field_area_polygon",
+                )
+
+        area_ha = _polygon_area_m2(self.measure_points) / 10000
+        perimeter_m = _path_length_m(self.measure_points, closed=len(self.measure_points) >= 3)
+        self.measure_area_var.set(f"Площа: {area_ha:.3f} га")
+        self.measure_perimeter_var.set(f"Периметр: {perimeter_m:.1f} м")
+        self.measure_points_var.set(f"Точки: {len(self.measure_points)}")
+
+        self.measure_points_list.delete(0, tk.END)
+        for index, (latitude, longitude) in enumerate(self.measure_points, start=1):
+            self.measure_points_list.insert(tk.END, f"{index}. {latitude:.6f}, {longitude:.6f}")
+
+        if not self.measure_points:
+            self.measure_hint_var.set("Лівою кнопкою миші додайте точки контуру поля на карті.")
+        elif len(self.measure_points) < 3:
+            remaining = 3 - len(self.measure_points)
+            point_word = "точку" if remaining == 1 else "точки"
+            self.measure_hint_var.set(f"Додайте ще {remaining} {point_word}. Після третьої точки з'явиться площа полігону.")
+        else:
+            self.measure_hint_var.set("Полігон побудовано. Можна додавати нові точки, скасовувати останню або переносити площу у вкладку поля.")
+
+    def apply_measured_area_to_field(self):
+        area_ha = _polygon_area_m2(self.measure_points) / 10000
+        if area_ha <= 0:
+            messagebox.showwarning("Увага", "Спочатку побудуйте контур щонайменше з трьох точок.")
+            return
+
+        self.entry_field_area.delete(0, tk.END)
+        self.entry_field_area.insert(0, f"{area_ha:.3f}")
+        self.show_section("refs")
+        self.measure_hint_var.set("Площу перенесено у форму додавання поля.")
+        messagebox.showinfo("Успішно", f"Площу {area_ha:.3f} га підставлено у картку поля.")
 
     def add_farm(self):
         try:
@@ -562,7 +977,7 @@ class AgroModulesView(tk.Frame):
             self.entry_farm_tax_id.delete(0, tk.END)
             self.entry_farm_area.delete(0, tk.END)
             self.entry_farm_area.insert(0, "0")
-            self.refresh_all()
+            self._refresh_after_db_change()
             messagebox.showinfo("Успішно", "Господарство додано")
         except Exception as exc:
             messagebox.showerror("Помилка", f"Не вдалося додати господарство:\n{exc}")
@@ -596,7 +1011,7 @@ class AgroModulesView(tk.Frame):
             self.entry_field_area.delete(0, tk.END)
             self.entry_field_bonitet.delete(0, tk.END)
             self.entry_field_bonitet.insert(0, "100")
-            self.refresh_all()
+            self._refresh_after_db_change()
             messagebox.showinfo("Успішно", "Поле додано")
         except Exception as exc:
             messagebox.showerror("Помилка", f"Не вдалося додати поле:\n{exc}")
@@ -610,7 +1025,7 @@ class AgroModulesView(tk.Frame):
             return
         try:
             видалити_господарство(int(value))
-            self.refresh_all()
+            self._refresh_after_db_change()
         except Exception as exc:
             messagebox.showerror("Помилка", f"Не вдалося видалити господарство:\n{exc}")
 
@@ -623,7 +1038,7 @@ class AgroModulesView(tk.Frame):
             return
         try:
             видалити_поле_за_id(int(value))
-            self.refresh_all()
+            self._refresh_after_db_change()
         except Exception as exc:
             messagebox.showerror("Помилка", f"Не вдалося видалити поле:\n{exc}")
 
@@ -634,8 +1049,8 @@ class AgroModulesView(tk.Frame):
         intro = self._create_card(self.tab_dirs)
         self._add_card_header(
             intro,
-            "Культури та добрива",
-            "Тут формується довідник культур і добрив, який потім використовується в нормах внесення та фінансових розрахунках.",
+            "Культури, добрива і препарати",
+            "Тут формується довідник культур, добрив і препаратів, який потім використовується в нормах внесення, обприскуванні та фінансових розрахунках.",
         )
         intro.pack(fill="x", pady=(0, 12))
 
@@ -643,11 +1058,14 @@ class AgroModulesView(tk.Frame):
         top.pack(fill="x")
         top.columnconfigure(0, weight=1)
         top.columnconfigure(1, weight=1)
+        top.columnconfigure(2, weight=1)
+        top.rowconfigure(0, weight=1)
 
         crop_box = self._create_card(top)
         self._add_card_header(crop_box, "Додати культуру", "Базова врожайність, винос елементів та ціна реалізації.")
         crop_box.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
         crop_box.columnconfigure(1, weight=1)
+        crop_box.rowconfigure(8, weight=1)
         self.entry_crop_name = self._create_labeled_entry(crop_box, 2, "Назва")
         self.entry_crop_yield = self._create_labeled_entry(crop_box, 3, "Очікувана врожайність, ц/га", default="0")
         self.entry_crop_n = self._create_labeled_entry(crop_box, 4, "Винос N, кг/ц", default="0")
@@ -655,26 +1073,40 @@ class AgroModulesView(tk.Frame):
         self.entry_crop_k = self._create_labeled_entry(crop_box, 6, "Винос K, кг/ц", default="0")
         self.entry_crop_price = self._create_labeled_entry(crop_box, 7, "Ціна за ц, грн", default="0")
         ttk.Button(crop_box, text="Додати культуру", style="Modern.TButton", command=self.add_crop).grid(
-            row=8, column=0, columnspan=2, sticky="ew", pady=(8, 0)
+            row=9, column=0, columnspan=2, sticky="ew", pady=(12, 0)
         )
 
         fert_box = self._create_card(top)
         self._add_card_header(fert_box, "Додати добриво", "Склад NPK та ціна на 1 кг для подальших розрахунків.")
-        fert_box.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
+        fert_box.grid(row=0, column=1, sticky="nsew", padx=8)
         fert_box.columnconfigure(1, weight=1)
+        fert_box.rowconfigure(8, weight=1)
         self.entry_fert_name = self._create_labeled_entry(fert_box, 2, "Назва")
         self.entry_fert_n = self._create_labeled_entry(fert_box, 3, "N, %", default="0")
         self.entry_fert_p = self._create_labeled_entry(fert_box, 4, "P, %", default="0")
         self.entry_fert_k = self._create_labeled_entry(fert_box, 5, "K, %", default="0")
         self.entry_fert_price = self._create_labeled_entry(fert_box, 6, "Ціна за кг, грн", default="0")
         ttk.Button(fert_box, text="Додати добриво", style="Modern.TButton", command=self.add_fertilizer).grid(
-            row=7, column=0, columnspan=2, sticky="ew", pady=(8, 0)
+            row=9, column=0, columnspan=2, sticky="ew", pady=(12, 0)
+        )
+
+        chemical_box = self._create_card(top)
+        self._add_card_header(chemical_box, "Додати препарат", "Довідник препаратів для модуля обприскування.")
+        chemical_box.grid(row=0, column=2, sticky="nsew", padx=(8, 0))
+        chemical_box.columnconfigure(1, weight=1)
+        chemical_box.rowconfigure(8, weight=1)
+        self.entry_chemical_name = self._create_labeled_entry(chemical_box, 2, "Назва")
+        self.entry_chemical_min = self._create_labeled_entry(chemical_box, 3, "Норма мін, л/га")
+        self.entry_chemical_max = self._create_labeled_entry(chemical_box, 4, "Норма макс, л/га")
+        ttk.Button(chemical_box, text="Додати препарат", style="Modern.TButton", command=self.add_chemical).grid(
+            row=9, column=0, columnspan=2, sticky="ew", pady=(12, 0)
         )
 
         bottom = ttk.Frame(self.tab_dirs, style="App.TFrame")
         bottom.pack(fill="both", expand=True, pady=(10, 0))
         bottom.columnconfigure(0, weight=1)
         bottom.columnconfigure(1, weight=1)
+        bottom.columnconfigure(2, weight=1)
         bottom.rowconfigure(0, weight=1)
 
         crop_tree_box = self._create_card(bottom)
@@ -695,7 +1127,7 @@ class AgroModulesView(tk.Frame):
             ],
         )
         frame.grid(row=1, column=0, sticky="nsew")
-        ttk.Button(crop_tree_box, text="Видалити вибрану культуру", command=self.delete_selected_crop).grid(
+        ttk.Button(crop_tree_box, text="Видалити вибрану культуру", style="Danger.TButton", command=self.delete_selected_crop).grid(
             row=2, column=0, sticky="ew", pady=(8, 0)
         )
 
@@ -716,7 +1148,26 @@ class AgroModulesView(tk.Frame):
             ],
         )
         frame.grid(row=1, column=0, sticky="nsew")
-        ttk.Button(fert_tree_box, text="Видалити вибране добриво", command=self.delete_selected_fertilizer).grid(
+        ttk.Button(fert_tree_box, text="Видалити вибране добриво",style="Danger.TButton", command=self.delete_selected_fertilizer).grid(
+            row=2, column=0, sticky="ew", pady=(8, 0)
+        )
+
+        chemical_tree_box = self._create_card(bottom)
+        self._add_card_header(chemical_tree_box, "Список препаратів")
+        chemical_tree_box.grid(row=0, column=2, sticky="nsew", padx=(8, 0))
+        chemical_tree_box.rowconfigure(1, weight=1)
+        chemical_tree_box.columnconfigure(0, weight=1)
+        frame, self.chemicals_tree = self._create_tree(
+            chemical_tree_box,
+            [
+                ("chemical_id", "ID", 60),
+                ("name", "Назва", 180),
+                ("rate_min", "Мін, л/га", 100),
+                ("rate_max", "Макс, л/га", 100),
+            ],
+        )
+        frame.grid(row=1, column=0, sticky="nsew")
+        ttk.Button(chemical_tree_box, text="Видалити вибраний препарат",style="Danger.TButton", command=self.delete_selected_chemical).grid(
             row=2, column=0, sticky="ew", pady=(8, 0)
         )
 
@@ -744,7 +1195,7 @@ class AgroModulesView(tk.Frame):
                 entry.delete(0, tk.END)
                 if default:
                     entry.insert(0, default)
-            self.refresh_all()
+            self._refresh_after_db_change()
             messagebox.showinfo("Успішно", "Культуру додано")
         except Exception as exc:
             messagebox.showerror("Помилка", f"Не вдалося додати культуру:\n{exc}")
@@ -771,10 +1222,43 @@ class AgroModulesView(tk.Frame):
                 entry.delete(0, tk.END)
                 if default:
                     entry.insert(0, default)
-            self.refresh_all()
+            self._refresh_after_db_change()
             messagebox.showinfo("Успішно", "Добриво додано")
         except Exception as exc:
             messagebox.showerror("Помилка", f"Не вдалося додати добриво:\n{exc}")
+
+    def add_chemical(self):
+        try:
+            name = self.entry_chemical_name.get().strip()
+            rate_min = float(self.entry_chemical_min.get().strip())
+            rate_max = float(self.entry_chemical_max.get().strip())
+            if not name:
+                raise ValueError("Вкажіть назву препарату")
+            додати_препарат(name, rate_min, rate_max)
+            for entry in (self.entry_chemical_name, self.entry_chemical_min, self.entry_chemical_max):
+                entry.delete(0, tk.END)
+            self._refresh_after_db_change()
+            messagebox.showinfo("Успішно", "Препарат додано")
+            return
+        except Exception as exc:
+            messagebox.showerror("Помилка", f"Не вдалося додати препарат:\n{exc}")
+            return
+        """
+        try:
+            name = self.entry_chemical_name.get().strip()
+            rate_min = float(self.entry_chemical_min.get().strip())
+            rate_max = float(self.entry_chemical_max.get().strip())
+            if not name:
+                raise ValueError("Р’РєР°Р¶С–С‚СЊ РЅР°Р·РІСѓ РїСЂРµРїР°СЂР°С‚Сѓ")
+            РґРѕРґР°С‚Рё_РїСЂРµРїР°СЂР°С‚(name, rate_min, rate_max)
+            for entry in (self.entry_chemical_name, self.entry_chemical_min, self.entry_chemical_max):
+                entry.delete(0, tk.END)
+            self._refresh_after_db_change()
+            messagebox.showinfo("РЈСЃРїС–С€РЅРѕ", "РџСЂРµРїР°СЂР°С‚ РґРѕРґР°РЅРѕ")
+        except Exception as exc:
+            messagebox.showerror("РџРѕРјРёР»РєР°", f"РќРµ РІРґР°Р»РѕСЃСЏ РґРѕРґР°С‚Рё РїСЂРµРїР°СЂР°С‚:\n{exc}")
+
+        """
 
     def delete_selected_crop(self):
         value = self._selected_first_value(self.crops_tree)
@@ -785,7 +1269,7 @@ class AgroModulesView(tk.Frame):
             return
         try:
             видалити_культуру(int(value))
-            self.refresh_all()
+            self._refresh_after_db_change()
         except Exception as exc:
             messagebox.showerror("Помилка", f"Не вдалося видалити культуру:\n{exc}")
 
@@ -798,9 +1282,40 @@ class AgroModulesView(tk.Frame):
             return
         try:
             видалити_добриво(int(value))
-            self.refresh_all()
+            self._refresh_after_db_change()
         except Exception as exc:
             messagebox.showerror("Помилка", f"Не вдалося видалити добриво:\n{exc}")
+
+    def delete_selected_chemical(self):
+        value = self._selected_first_value(self.chemicals_tree)
+        if value is None:
+            messagebox.showwarning("Увага", "Оберіть препарат")
+            return
+        chemical_name = self.chemicals_tree.item(self.chemicals_tree.selection()[0])["values"][1]
+        if not messagebox.askyesno("Підтвердження", "Видалити вибраний препарат?"):
+            return
+        try:
+            видалити_препарат(chemical_name)
+            self._refresh_after_db_change()
+            return
+        except Exception as exc:
+            messagebox.showerror("Помилка", f"Не вдалося видалити препарат:\n{exc}")
+            return
+        """
+        value = self._selected_first_value(self.chemicals_tree)
+        if value is None:
+            messagebox.showwarning("РЈРІР°РіР°", "РћР±РµСЂС–С‚СЊ РїСЂРµРїР°СЂР°С‚")
+            return
+        chemical_name = self.chemicals_tree.item(self.chemicals_tree.selection()[0])["values"][1]
+        if not messagebox.askyesno("РџС–РґС‚РІРµСЂРґР¶РµРЅРЅСЏ", "Р’РёРґР°Р»РёС‚Рё РІРёР±СЂР°РЅРёР№ РїСЂРµРїР°СЂР°С‚?"):
+            return
+        try:
+            РІРёРґР°Р»РёС‚Рё_РїСЂРµРїР°СЂР°С‚(chemical_name)
+            self._refresh_after_db_change()
+        except Exception as exc:
+            messagebox.showerror("РџРѕРјРёР»РєР°", f"РќРµ РІРґР°Р»РѕСЃСЏ РІРёРґР°Р»РёС‚Рё РїСЂРµРїР°СЂР°С‚:\n{exc}")
+
+        """
 
     # ------------------------------------------------------------------
     # Tab 3. Fertilizer norms
@@ -851,6 +1366,7 @@ class AgroModulesView(tk.Frame):
         frame, self.norms_tree = self._create_tree(
             history_box,
             [
+                ("calc_id", "ID", 60),
                 ("calc_date", "Дата", 95),
                 ("field", "Поле", 180),
                 ("crop", "Культура", 160),
@@ -862,6 +1378,9 @@ class AgroModulesView(tk.Frame):
             ],
         )
         frame.grid(row=1, column=0, sticky="nsew")
+        ttk.Button(history_box, text="Видалити вибраний розрахунок", style="Danger.TButton", command=self.delete_selected_norm).grid(
+            row=2, column=0, sticky="ew", pady=(8, 0)
+        )
 
     def calculate_norms(self):
         try:
@@ -906,9 +1425,25 @@ class AgroModulesView(tk.Frame):
                 f"Орієнтовна вартість: {estimated_cost_per_ha:.2f} грн/га | На поле: {total_cost:.2f} грн"
             )
             self.refresh_histories()
+            self._notify_host_data_changed()
             messagebox.showinfo("Успішно", "Розрахунок норми внесення збережено")
         except Exception as exc:
             messagebox.showerror("Помилка", f"Не вдалося виконати розрахунок:\n{exc}")
+
+    def delete_selected_norm(self):
+        value = self._selected_first_value(self.norms_tree)
+        if value is None:
+            messagebox.showwarning("Увага", "Оберіть розрахунок норми")
+            return
+        if not messagebox.askyesno("Підтвердження", "Видалити вибраний розрахунок норми?"):
+            return
+        try:
+            видалити_розрахунок_норми(int(value))
+            self.refresh_histories()
+            self._notify_host_data_changed()
+            messagebox.showinfo("Успішно", "Розрахунок норми видалено")
+        except Exception as exc:
+            messagebox.showerror("Помилка", f"Не вдалося видалити розрахунок норми:\n{exc}")
 
     # ------------------------------------------------------------------
     # Tab 4. Yield forecast
@@ -964,6 +1499,7 @@ class AgroModulesView(tk.Frame):
         frame, self.forecasts_tree = self._create_tree(
             history_box,
             [
+                ("forecast_id", "ID", 60),
                 ("forecast_date", "Дата", 95),
                 ("field", "Поле", 180),
                 ("crop", "Культура", 160),
@@ -974,6 +1510,9 @@ class AgroModulesView(tk.Frame):
             ],
         )
         frame.grid(row=1, column=0, sticky="nsew")
+        ttk.Button(history_box, text="Видалити вибраний прогноз", style="Danger.TButton", command=self.delete_selected_forecast).grid(
+            row=2, column=0, sticky="ew", pady=(8, 0)
+        )
 
     def calculate_forecast(self):
         try:
@@ -1014,9 +1553,26 @@ class AgroModulesView(tk.Frame):
             )
             self.refresh_histories()
             self.refresh_finance_sources()
+            self._notify_host_data_changed()
             messagebox.showinfo("Успішно", "Прогноз урожайності збережено")
         except Exception as exc:
             messagebox.showerror("Помилка", f"Не вдалося виконати прогноз:\n{exc}")
+
+    def delete_selected_forecast(self):
+        value = self._selected_first_value(self.forecasts_tree)
+        if value is None:
+            messagebox.showwarning("Увага", "Оберіть прогноз")
+            return
+        if not messagebox.askyesno("Підтвердження", "Видалити вибраний прогноз? Пов'язані фінансові розрахунки теж буде видалено."):
+            return
+        try:
+            видалити_прогноз_за_id(int(value))
+            self.refresh_histories()
+            self.refresh_finance_sources()
+            self._notify_host_data_changed()
+            messagebox.showinfo("Успішно", "Прогноз видалено")
+        except Exception as exc:
+            messagebox.showerror("Помилка", f"Не вдалося видалити прогноз:\n{exc}")
 
     # ------------------------------------------------------------------
     # Tab 5. Finance
@@ -1065,6 +1621,7 @@ class AgroModulesView(tk.Frame):
         frame, self.financials_tree = self._create_tree(
             history_box,
             [
+                ("fin_id", "ID", 60),
                 ("period", "Рік", 70),
                 ("field", "Поле", 160),
                 ("crop", "Культура", 150),
@@ -1076,6 +1633,9 @@ class AgroModulesView(tk.Frame):
             ],
         )
         frame.grid(row=1, column=0, sticky="nsew")
+        ttk.Button(history_box, text="Видалити вибраний фінансовий розрахунок", style="Danger.TButton", command=self.delete_selected_finance).grid(
+            row=2, column=0, sticky="ew", pady=(8, 0)
+        )
 
     def calculate_finance(self):
         try:
@@ -1114,9 +1674,25 @@ class AgroModulesView(tk.Frame):
                 f"На площу {area_ha:.2f} га: дохід {total_revenue:.2f} грн | прибуток {total_profit:.2f} грн"
             )
             self.refresh_histories()
+            self._notify_host_data_changed()
             messagebox.showinfo("Успішно", "Фінансовий розрахунок збережено")
         except Exception as exc:
             messagebox.showerror("Помилка", f"Не вдалося виконати фінансовий розрахунок:\n{exc}")
+
+    def delete_selected_finance(self):
+        value = self._selected_first_value(self.financials_tree)
+        if value is None:
+            messagebox.showwarning("Увага", "Оберіть фінансовий розрахунок")
+            return
+        if not messagebox.askyesno("Підтвердження", "Видалити вибраний фінансовий розрахунок?"):
+            return
+        try:
+            видалити_фінансовий_розрахунок(int(value))
+            self.refresh_histories()
+            self._notify_host_data_changed()
+            messagebox.showinfo("Успішно", "Фінансовий розрахунок видалено")
+        except Exception as exc:
+            messagebox.showerror("Помилка", f"Не вдалося видалити фінансовий розрахунок:\n{exc}")
 
     # ------------------------------------------------------------------
     # Refreshers
@@ -1139,7 +1715,14 @@ class AgroModulesView(tk.Frame):
         self.combo_field_farm["values"] = list(self.farm_map.keys())
         if not self.combo_field_farm.get() and self.combo_field_farm["values"]:
             self.combo_field_farm.set("Без господарства")
+        chemicals = отримати_препарати()
+        """
+        if not self.combo_field_farm.get() and self.combo_field_farm["values"]:
+            self.combo_field_farm.set("Без господарства")
 
+        chemicals = РѕС‚СЂРёРјР°С‚Рё_РїСЂРµРїР°СЂР°С‚Рё()
+
+        """
         self.field_map = {}
         field_labels = []
         field_rows = []
@@ -1203,6 +1786,18 @@ class AgroModulesView(tk.Frame):
             )
         self.combo_norm_fertilizer["values"] = fertilizer_labels
         self._set_tree_rows(self.fertilizers_tree, fertilizer_rows)
+        self._set_tree_rows(
+            self.chemicals_tree,
+            [
+                (
+                    chemical_id,
+                    name,
+                    f"{_safe_float(rate_min):.3f}",
+                    f"{_safe_float(rate_max):.3f}",
+                )
+                for chemical_id, name, rate_min, rate_max in chemicals
+            ],
+        )
 
         farm_rows = [
             (
@@ -1231,6 +1826,7 @@ class AgroModulesView(tk.Frame):
             field_display = row.get("cadastral_number") or row.get("field_name") or "-"
             norm_rows.append(
                 (
+                    row.get("calc_id") or "-",
                     row.get("calc_date") or "-",
                     field_display,
                     row.get("crop_name") or "-",
@@ -1249,6 +1845,7 @@ class AgroModulesView(tk.Frame):
             field_display = row.get("cadastral_number") or row.get("field_name") or "-"
             forecast_rows.append(
                 (
+                    row.get("forecast_id") or "-",
                     row.get("forecast_date") or "-",
                     field_display,
                     row.get("crop_name") or "-",
@@ -1265,6 +1862,7 @@ class AgroModulesView(tk.Frame):
             field_display = row.get("cadastral_number") or row.get("field_name") or "-"
             financial_rows.append(
                 (
+                    row.get("fin_id") or "-",
                     row.get("period") or "-",
                     field_display,
                     row.get("crop_name") or "-",
@@ -1276,288 +1874,6 @@ class AgroModulesView(tk.Frame):
                 )
             )
         self._set_tree_rows(self.financials_tree, financial_rows)
-
-
-class AddDataView(tk.Frame):
-    def __init__(self, master=None, on_data_changed=None):
-        super().__init__(master, bg="#edf3f8")
-        self.on_data_changed = on_data_changed
-        self.colors = {
-            "bg": "#edf3f8",
-            "panel": "#ffffff",
-            "panel_alt": "#f5f8fb",
-            "text": "#173042",
-            "muted": "#668196",
-            "border": "#d8e1ea",
-            "accent": "#2d8a67",
-            "accent2": "#0f6cbd",
-            "danger": "#c55a11",
-        }
-
-        self.style = ttk.Style(self)
-        try:
-            self.style.theme_use("clam")
-        except tk.TclError:
-            pass
-        self._configure_styles()
-        self._build_ui()
-        self.refresh_all()
-
-    def _configure_styles(self):
-        self.style.configure("AddData.TFrame", background=self.colors["bg"])
-        self.style.configure(
-            "AddDataTitle.TLabel",
-            background=self.colors["bg"],
-            foreground=self.colors["text"],
-            font=("Segoe UI", 24, "bold"),
-        )
-        self.style.configure(
-            "AddDataText.TLabel",
-            background=self.colors["bg"],
-            foreground=self.colors["muted"],
-            font=("Segoe UI", 10),
-        )
-        self.style.configure("AddData.Treeview", rowheight=30, font=("Segoe UI", 10), background="#ffffff", fieldbackground="#ffffff")
-        self.style.configure(
-            "AddData.Treeview.Heading",
-            font=("Segoe UI", 10, "bold"),
-            background="#e9f0f6",
-            foreground=self.colors["text"],
-        )
-
-    def _labeled_entry(self, parent, row, text, default=""):
-        tk.Label(
-            parent,
-            text=text,
-            bg=self.colors["panel"],
-            fg=self.colors["text"],
-            font=("Segoe UI", 11, "bold"),
-        ).grid(row=row, column=0, sticky="w", pady=6, padx=(0, 12))
-        entry = tk.Entry(
-            parent,
-            font=("Segoe UI", 12),
-            relief="solid",
-            bd=1,
-            highlightthickness=1,
-            highlightbackground=self.colors["border"],
-        )
-        entry.grid(row=row, column=1, sticky="ew", pady=6)
-        if default:
-            entry.insert(0, default)
-        entry.bind("<FocusIn>", показати_екранну_клавіатуру)
-        return entry
-
-    def _build_ui(self):
-        self.columnconfigure(0, weight=1)
-        self.rowconfigure(1, weight=1)
-
-        hero = _create_panel(self, bg=self.colors["panel"], border=self.colors["border"], padding=(24, 20))
-        hero.grid(row=0, column=0, sticky="ew", pady=(0, 16))
-        hero.columnconfigure(0, weight=1)
-        ttk.Label(hero, text="Додати дані", style="AddDataTitle.TLabel").grid(row=0, column=0, sticky="w")
-        ttk.Label(
-            hero,
-            text="Тепер усе працює всередині програми: додавайте поля та препарати без окремого спливаючого вікна.",
-            style="AddDataText.TLabel",
-        ).grid(row=1, column=0, sticky="w", pady=(6, 0))
-
-        body = tk.Frame(self, bg=self.colors["bg"])
-        body.grid(row=1, column=0, sticky="nsew")
-        body.columnconfigure(0, weight=1)
-        body.columnconfigure(1, weight=1)
-        body.rowconfigure(0, weight=1)
-
-        field_card = _create_panel(body, bg=self.colors["panel"], border=self.colors["border"], padding=(22, 22))
-        field_card.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
-        field_card.columnconfigure(0, weight=1)
-        field_card.rowconfigure(2, weight=1)
-        tk.Label(field_card, text="Поля для обприскування", bg=self.colors["panel"], fg=self.colors["text"], font=("Segoe UI", 18, "bold")).grid(row=0, column=0, sticky="w")
-        tk.Label(
-            field_card,
-            text="Площа тут зберігається в арах для модуля розрахунку витрати. За потреби одразу можна вказати кадастровий номер.",
-            bg=self.colors["panel"],
-            fg=self.colors["muted"],
-            font=("Segoe UI", 10),
-            justify="left",
-            wraplength=520,
-        ).grid(row=1, column=0, sticky="w", pady=(6, 14))
-
-        field_form = tk.Frame(field_card, bg=self.colors["panel"])
-        field_form.grid(row=2, column=0, sticky="ew")
-        field_form.columnconfigure(1, weight=1)
-        self.entry_add_field_name = self._labeled_entry(field_form, 0, "Назва поля")
-        self.entry_add_field_cadastral = self._labeled_entry(field_form, 1, "Кадастровий номер")
-        self.entry_add_field_area = self._labeled_entry(field_form, 2, "Площа, ар")
-        ttk.Button(field_form, text="Додати поле", style="Primary.TButton", command=self.add_field).grid(
-            row=3, column=0, columnspan=2, sticky="ew", pady=(10, 14)
-        )
-
-        field_table_box = tk.Frame(field_card, bg=self.colors["panel"])
-        field_table_box.grid(row=3, column=0, sticky="nsew")
-        field_table_box.columnconfigure(0, weight=1)
-        field_table_box.rowconfigure(0, weight=1)
-        frame, self.fields_tree = _create_tree_widget(
-            field_table_box,
-            [
-                ("field_id", "ID", 55),
-                ("name", "Поле", 180),
-                ("cadastral_number", "Кадастровий номер", 200),
-                ("area_ares", "Площа, ар", 90),
-            ],
-            frame_style="AddData.TFrame",
-            tree_style="AddData.Treeview",
-            anchor="w",
-        )
-        frame.grid(row=0, column=0, sticky="nsew")
-        ttk.Button(field_card, text="Видалити вибране поле", style="Danger.TButton", command=self.delete_selected_field).grid(
-            row=4, column=0, sticky="ew", pady=(14, 0)
-        )
-
-        chemical_card = _create_panel(body, bg=self.colors["panel"], border=self.colors["border"], padding=(22, 22))
-        chemical_card.grid(row=0, column=1, sticky="nsew", padx=(10, 0))
-        chemical_card.columnconfigure(0, weight=1)
-        chemical_card.rowconfigure(2, weight=1)
-        tk.Label(chemical_card, text="Препарати", bg=self.colors["panel"], fg=self.colors["text"], font=("Segoe UI", 18, "bold")).grid(row=0, column=0, sticky="w")
-        tk.Label(
-            chemical_card,
-            text="Оновлюйте довідник препаратів поруч із полями, щоб дані одразу з'являлись у розрахунках.",
-            bg=self.colors["panel"],
-            fg=self.colors["muted"],
-            font=("Segoe UI", 10),
-            justify="left",
-            wraplength=520,
-        ).grid(row=1, column=0, sticky="w", pady=(6, 14))
-
-        chemical_form = tk.Frame(chemical_card, bg=self.colors["panel"])
-        chemical_form.grid(row=2, column=0, sticky="ew")
-        chemical_form.columnconfigure(1, weight=1)
-        self.entry_add_chemical_name = self._labeled_entry(chemical_form, 0, "Назва препарату")
-        self.entry_add_chemical_min = self._labeled_entry(chemical_form, 1, "Норма мін, л/га")
-        self.entry_add_chemical_max = self._labeled_entry(chemical_form, 2, "Норма макс, л/га")
-        ttk.Button(chemical_form, text="Додати препарат", style="Primary.TButton", command=self.add_chemical).grid(
-            row=3, column=0, columnspan=2, sticky="ew", pady=(10, 14)
-        )
-
-        chemical_table_box = tk.Frame(chemical_card, bg=self.colors["panel"])
-        chemical_table_box.grid(row=3, column=0, sticky="nsew")
-        chemical_table_box.columnconfigure(0, weight=1)
-        chemical_table_box.rowconfigure(0, weight=1)
-        frame, self.chemicals_tree = _create_tree_widget(
-            chemical_table_box,
-            [
-                ("id", "ID", 55),
-                ("name", "Препарат", 180),
-                ("rate_min", "Мін, л/га", 100),
-                ("rate_max", "Макс, л/га", 100),
-            ],
-            frame_style="AddData.TFrame",
-            tree_style="AddData.Treeview",
-            anchor="w",
-        )
-        frame.grid(row=0, column=0, sticky="nsew")
-        ttk.Button(
-            chemical_card,
-            text="Видалити вибраний препарат",
-            style="Danger.TButton",
-            command=self.delete_selected_chemical,
-        ).grid(row=4, column=0, sticky="ew", pady=(14, 0))
-
-    def refresh_fields(self):
-        _set_tree_rows(
-            self.fields_tree,
-            [
-                (
-                    field["field_id"],
-                    field["name"],
-                    field.get("cadastral_number") or "",
-                    f"{_safe_float(field.get('area_ares')):.2f}",
-                )
-                for field in отримати_агро_поля()
-            ],
-        )
-
-    def refresh_chemicals(self):
-        _set_tree_rows(
-            self.chemicals_tree,
-            [
-                (chemical_id, name, f"{_safe_float(rate_min):.3f}", f"{_safe_float(rate_max):.3f}")
-                for chemical_id, name, rate_min, rate_max in отримати_препарати()
-            ],
-        )
-
-    def refresh_all(self):
-        self.refresh_fields()
-        self.refresh_chemicals()
-
-    def _after_data_change(self):
-        self.refresh_all()
-        if self.on_data_changed:
-            self.on_data_changed()
-
-    def add_field(self):
-        try:
-            name = self.entry_add_field_name.get().strip()
-            cadastral_number = self.entry_add_field_cadastral.get().strip() or None
-            area = float(self.entry_add_field_area.get().strip())
-            if not name and not cadastral_number:
-                raise ValueError("Вкажіть назву поля або кадастровий номер")
-            if area <= 0:
-                raise ValueError("Площа має бути більшою за нуль")
-            додати_поле(
-                name=name or cadastral_number,
-                area=area,
-                cadastral_number=cadastral_number,
-            )
-            _clear_entries(
-                self.entry_add_field_name,
-                self.entry_add_field_cadastral,
-                self.entry_add_field_area,
-            )
-            self._after_data_change()
-            messagebox.showinfo("Успішно", "Поле додано")
-        except Exception as exc:
-            messagebox.showerror("Помилка", f"Не вдалося додати поле:\n{exc}")
-
-    def delete_selected_field(self):
-        field_id = _selected_first_tree_value(self.fields_tree)
-        if field_id is None:
-            messagebox.showwarning("Увага", "Оберіть поле")
-            return
-        if not messagebox.askyesno("Підтвердження", "Видалити вибране поле?"):
-            return
-        видалити_поле_за_id(int(field_id))
-        self._after_data_change()
-        messagebox.showinfo("Успішно", "Поле видалено")
-
-    def add_chemical(self):
-        try:
-            name = self.entry_add_chemical_name.get().strip()
-            rate_min = float(self.entry_add_chemical_min.get().strip())
-            rate_max = float(self.entry_add_chemical_max.get().strip())
-            if not name:
-                raise ValueError("Вкажіть назву препарату")
-            додати_препарат(name, rate_min, rate_max)
-            _clear_entries(
-                self.entry_add_chemical_name,
-                self.entry_add_chemical_min,
-                self.entry_add_chemical_max,
-            )
-            self._after_data_change()
-            messagebox.showinfo("Успішно", "Препарат додано")
-        except Exception as exc:
-            messagebox.showerror("Помилка", f"Не вдалося додати препарат:\n{exc}")
-
-    def delete_selected_chemical(self):
-        values = _selected_tree_values(self.chemicals_tree)
-        if not values:
-            messagebox.showwarning("Увага", "Оберіть препарат")
-            return
-        chemical_name = values[1]
-        if not messagebox.askyesno("Підтвердження", "Видалити вибраний препарат?"):
-            return
-        видалити_препарат(chemical_name)
-        self._after_data_change()
-        messagebox.showinfo("Успішно", "Препарат видалено")
 
 
 class AgroCalcApp:
@@ -1663,6 +1979,7 @@ class AgroCalcApp:
         self.var_speed = tk.StringVar(value="")
         self.agro_screen_map = {
             "agro_refs": "refs",
+            "agro_field_area": "field_area",
             "agro_dirs": "dirs",
             "agro_norms": "norms",
             "agro_forecast": "forecast",
@@ -1716,7 +2033,6 @@ class AgroCalcApp:
         self._build_dashboard()
         self._build_calculator()
         self._build_history()
-        self._build_add_data()
         self._build_agro_modules()
 
     def _build_sidebar(self):
@@ -1734,14 +2050,14 @@ class AgroCalcApp:
         self.nav_buttons = {}
         nav_items = [
             ("dashboard", "Головна"),
-            ("calculator", "Розрахунок витрати"),
-            ("history", "Історія"),
-            ("add_data", "Додати дані"),
             ("agro_refs", "Господарства і поля"),
+            ("agro_field_area", "Площа поля"),
+            ("calculator", "Розрахунок витрати"),
             ("agro_dirs", "Культури і добрива"),
             ("agro_norms", "Норми добрив"),
             ("agro_forecast", "Прогноз урожайності"),
             ("agro_finance", "Фінансові показники"),
+            ("history", "Історія"),
         ]
         for key, text in nav_items:
             button = tk.Button(
@@ -1765,7 +2081,7 @@ class AgroCalcApp:
 
         bottom = tk.Frame(self.sidebar, bg=self.colors["side"])
         bottom.pack(side="bottom", fill="x", padx=14, pady=16)
-        self._side_action(bottom, "Швидко до додавання", "#1d7f58", self.open_add_data).pack(fill="x", pady=4)
+        self._side_action(bottom, "Культури і добрива", "#1d7f58", lambda: self.show_screen("agro_dirs")).pack(fill="x", pady=4)
         self._side_action(bottom, "Господарства і поля", self.colors["accent2"], lambda: self.show_agro_section("refs")).pack(fill="x", pady=4)
 
     def _side_action(self, parent, text, bg, command):
@@ -1794,54 +2110,393 @@ class AgroCalcApp:
             grid=grid or None,
         )
 
-    def _card(self, parent, title, text, button_text, command, row, column):
+    def _metric_card(self, parent, title, value_var, note_var, accent, row, column):
         card = self._panel(parent)
-        card.grid(
-            row=row,
-            column=column,
-            sticky="nsew",
-            padx=(0, 8) if column == 0 else (8, 0),
-            pady=(0, 16),
+        if column == 0:
+            padx = (0, 8)
+        elif column == 3:
+            padx = (8, 0)
+        else:
+            padx = 8
+        card.grid(row=row, column=column, sticky="nsew", padx=padx, pady=(0, 16))
+        tk.Label(card, text=title, bg=self.colors["panel"], fg=self.colors["muted"], font=("Segoe UI", 10, "bold")).pack(anchor="w")
+        tk.Label(card, textvariable=value_var, bg=self.colors["panel"], fg=accent, font=("Segoe UI", 24, "bold")).pack(anchor="w", pady=(14, 8))
+        tk.Label(card, textvariable=note_var, bg=self.colors["panel"], fg=self.colors["text"], font=("Segoe UI", 10), justify="left", wraplength=220).pack(anchor="w")
+
+    def _dashboard_action(self, parent, text, style, command, row, column):
+        ttk.Button(parent, text=text, style=style, command=command).grid(row=row, column=column, sticky="ew", padx=6, pady=6)
+
+    def _draw_empty_chart(self, canvas, title):
+        width = int(canvas["width"])
+        height = int(canvas["height"])
+        canvas.delete("all")
+        canvas.create_text(width / 2, height / 2 - 10, text=title, fill=self.colors["text"], font=("Segoe UI", 14, "bold"))
+        canvas.create_text(
+            width / 2,
+            height / 2 + 16,
+            text="Дані з'являться після збереження записів у відповідному модулі.",
+            fill=self.colors["muted"],
+            font=("Segoe UI", 10),
         )
-        tk.Label(card, text=title, bg=self.colors["panel"], fg=self.colors["text"], font=("Segoe UI", 18, "bold")).pack(anchor="w")
-        tk.Label(card, text=text, bg=self.colors["panel"], fg=self.colors["muted"], font=("Segoe UI", 10), wraplength=420, justify="left").pack(anchor="w", pady=(8, 18))
-        ttk.Button(card, text=button_text, style="Secondary.TButton", command=command).pack(anchor="w")
+
+    def _draw_dashboard_area_chart(self, fields):
+        canvas = self.dashboard_area_canvas
+        canvas.delete("all")
+        if not fields:
+            self._draw_empty_chart(canvas, "Поки що немає полів для аналізу")
+            return
+
+        top_fields = sorted(fields, key=lambda row: _safe_float(row.get("area_ha")), reverse=True)[:5]
+        width = int(canvas["width"])
+        height = int(canvas["height"])
+        margin_left = 48
+        margin_right = 22
+        margin_top = 24
+        margin_bottom = 58
+        plot_width = width - margin_left - margin_right
+        plot_height = height - margin_top - margin_bottom
+        max_value = max(_safe_float(row.get("area_ha")) for row in top_fields) or 1.0
+        bar_width = max(42, int(plot_width / max(len(top_fields) * 1.7, 1)))
+        gap = (plot_width - bar_width * len(top_fields)) / max(len(top_fields) + 1, 1)
+
+        canvas.create_line(margin_left, height - margin_bottom, width - margin_right, height - margin_bottom, fill=self.colors["border"], width=2)
+        for step in range(1, 5):
+            y = margin_top + plot_height * step / 4
+            canvas.create_line(margin_left, y, width - margin_right, y, fill="#edf3f8")
+
+        for index, row in enumerate(top_fields):
+            value = _safe_float(row.get("area_ha"))
+            x0 = margin_left + gap + index * (bar_width + gap)
+            x1 = x0 + bar_width
+            y1 = height - margin_bottom
+            bar_height = (value / max_value) * plot_height
+            y0 = y1 - bar_height
+            canvas.create_rectangle(x0, y0, x1, y1, fill=self.colors["accent2"], outline="")
+            canvas.create_text((x0 + x1) / 2, y0 - 12, text=f"{value:.1f}", fill=self.colors["text"], font=("Segoe UI", 9, "bold"))
+            canvas.create_text((x0 + x1) / 2, y1 + 18, text=(row.get("name") or "Поле")[:16], fill=self.colors["muted"], font=("Segoe UI", 9))
+
+    def _draw_dashboard_finance_chart(self, financials):
+        canvas = self.dashboard_mix_canvas
+        canvas.delete("all")
+        if not financials:
+            self._draw_empty_chart(canvas, "Ще немає фінансових розрахунків")
+            return
+
+        metrics = [
+            ("Витрати", sum(_safe_float(row.get("cost_per_ha")) for row in financials) / len(financials), "#d97706"),
+            ("Дохід", sum(_safe_float(row.get("revenue_per_ha")) for row in financials) / len(financials), self.colors["accent"]),
+            ("Прибуток", sum(_safe_float(row.get("profit_per_ha")) for row in financials) / len(financials), self.colors["accent2"]),
+        ]
+        width = int(canvas["width"])
+        height = int(canvas["height"])
+        margin_left = 58
+        margin_right = 28
+        margin_top = 22
+        margin_bottom = 46
+        plot_width = width - margin_left - margin_right
+        plot_height = height - margin_top - margin_bottom
+        max_value = max(value for _, value, _ in metrics) or 1.0
+        bar_width = max(54, int(plot_width / 5))
+        gap = (plot_width - bar_width * len(metrics)) / max(len(metrics) + 1, 1)
+
+        canvas.create_line(margin_left, height - margin_bottom, width - margin_right, height - margin_bottom, fill=self.colors["border"], width=2)
+        for step in range(5):
+            label_value = max_value * (4 - step) / 4
+            y = margin_top + plot_height * step / 4
+            canvas.create_text(margin_left - 10, y, text=f"{label_value:.0f}", fill=self.colors["muted"], font=("Segoe UI", 8), anchor="e")
+            canvas.create_line(margin_left, y, width - margin_right, y, fill="#edf3f8")
+
+        for index, (label, value, color) in enumerate(metrics):
+            x0 = margin_left + gap + index * (bar_width + gap)
+            x1 = x0 + bar_width
+            y1 = height - margin_bottom
+            bar_height = (value / max_value) * plot_height
+            y0 = y1 - bar_height
+            canvas.create_rectangle(x0, y0, x1, y1, fill=color, outline="")
+            canvas.create_text((x0 + x1) / 2, y0 - 12, text=f"{value:.0f}", fill=self.colors["text"], font=("Segoe UI", 9, "bold"))
+            canvas.create_text((x0 + x1) / 2, y1 + 18, text=label, fill=self.colors["muted"], font=("Segoe UI", 9))
+
+    def _draw_dashboard_activity_chart(self, history_rows, norm_rows, forecasts, financials):
+        canvas = self.dashboard_mix_canvas
+        canvas.delete("all")
+        items = [
+            ("Обприскування", len(history_rows), self.colors["accent2"]),
+            ("Норми", len(norm_rows), self.colors["accent"]),
+            ("Прогнози", len(forecasts), "#d97706"),
+            ("Фінанси", len(financials), "#c55a11"),
+        ]
+        if not any(value for _, value, _ in items):
+            self._draw_empty_chart(canvas, "Поки що немає збережених записів")
+            return
+
+        width = int(canvas["width"])
+        bar_left = 150
+        bar_right = width - 60
+        bar_width = bar_right - bar_left
+        max_value = max(value for _, value, _ in items) or 1
+        top = 36
+        gap = 46
+
+        for index, (label, value, color) in enumerate(items):
+            y = top + index * gap
+            canvas.create_text(24, y + 10, text=label, fill=self.colors["text"], font=("Segoe UI", 10, "bold"), anchor="w")
+            canvas.create_rectangle(bar_left, y, bar_right, y + 18, fill="#edf3f8", outline="")
+            fill_width = bar_width * value / max_value if max_value else 0
+            canvas.create_rectangle(bar_left, y, bar_left + fill_width, y + 18, fill=color, outline="")
+            canvas.create_text(bar_right + 8, y + 9, text=str(value), fill=self.colors["muted"], font=("Segoe UI", 10, "bold"), anchor="w")
+
+    def _draw_dashboard_donut(self, completed, total):
+        if not hasattr(self, "dashboard_donut_canvas"):
+            return
+
+        canvas = self.dashboard_donut_canvas
+        canvas.delete("all")
+        width = int(canvas["width"])
+        height = int(canvas["height"])
+        center_x = width / 2
+        center_y = height / 2 - 8
+        radius = 74
+        percent = (completed / total * 100) if total else 0.0
+
+        canvas.create_oval(
+            center_x - radius,
+            center_y - radius,
+            center_x + radius,
+            center_y + radius,
+            outline="#e8eff5",
+            width=18,
+        )
+        if percent > 0:
+            canvas.create_arc(
+                center_x - radius,
+                center_y - radius,
+                center_x + radius,
+                center_y + radius,
+                start=90,
+                extent=-(360 * percent / 100),
+                style="arc",
+                outline=self.colors["accent"],
+                width=18,
+            )
+
+        canvas.create_text(center_x, center_y - 8, text=f"{percent:.0f}%", fill=self.colors["text"], font=("Segoe UI", 24, "bold"))
+        canvas.create_text(center_x, center_y + 18, text="готово", fill=self.colors["muted"], font=("Segoe UI", 10, "bold"))
+        canvas.create_text(
+            center_x,
+            height - 18,
+            text=f"{completed} з {total} прогнозів мають фінансовий розрахунок" if total else "Ще немає прогнозів для розрахунку",
+            fill=self.colors["muted"],
+            font=("Segoe UI", 9),
+        )
+
+    def _render_dashboard_calendar(self):
+        if not hasattr(self, "dashboard_calendar_grid"):
+            return
+
+        now = datetime.now()
+        weekday_names = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Нд"]
+        month_names = [
+            "січень", "лютий", "березень", "квітень", "травень", "червень",
+            "липень", "серпень", "вересень", "жовтень", "листопад", "грудень",
+        ]
+        self.dashboard_clock_title_var.set(f"{month_names[now.month - 1].capitalize()} {now.year}")
+
+        for widget in self.dashboard_calendar_grid.winfo_children():
+            widget.destroy()
+
+        for column, day_name in enumerate(weekday_names):
+            tk.Label(
+                self.dashboard_calendar_grid,
+                text=day_name,
+                bg=self.colors["panel"],
+                fg=self.colors["muted"],
+                font=("Segoe UI", 10, "bold"),
+                width=4,
+            ).grid(row=0, column=column, padx=2, pady=(0, 8))
+
+        month_matrix = calendar.Calendar(firstweekday=0).monthdayscalendar(now.year, now.month)
+        for row_index, week in enumerate(month_matrix, start=1):
+            for column, day in enumerate(week):
+                is_today = day == now.day
+                bg = "#dff1ea" if is_today else self.colors["panel2"]
+                fg = self.colors["accent"] if is_today else self.colors["text"]
+                text = str(day) if day else ""
+                tk.Label(
+                    self.dashboard_calendar_grid,
+                    text=text,
+                    bg=bg,
+                    fg=fg,
+                    font=("Segoe UI", 10, "bold" if is_today else "normal"),
+                    width=4,
+                    pady=6,
+                ).grid(row=row_index, column=column, padx=2, pady=2, sticky="nsew")
+
+    def _update_dashboard_clock(self):
+        if not hasattr(self, "dashboard_time_var"):
+            return
+
+        now = datetime.now()
+        weekday_names = [
+            "понеділок", "вівторок", "середа", "четвер", "п'ятниця", "субота", "неділя",
+        ]
+        self.dashboard_time_var.set(now.strftime("%H:%M:%S"))
+        self.dashboard_date_var.set(f"{weekday_names[now.weekday()]}, {now.strftime('%d.%m.%Y')}")
+        self._render_dashboard_calendar()
+        self.root.after(1000, self._update_dashboard_clock)
+
+    def refresh_dashboard(self):
+        if not hasattr(self, "dashboard"):
+            return
+        try:
+            farms = отримати_господарства()
+            fields = отримати_агро_поля()
+            forecasts = отримати_прогнози_розширені()
+            financials = отримати_фінансові_розрахунки()
+            history_rows = отримати_історію()
+            norm_rows = отримати_історію_норм()
+        except Exception as exc:
+            if hasattr(self, "dashboard_status_var"):
+                self.dashboard_status_var.set(f"Не вдалося завантажити статистику: {exc}")
+            return
+
+        total_area = sum(_safe_float(row.get("area_ha")) for row in fields)
+        avg_yield = sum(_safe_float(row.get("yield_predicted")) for row in forecasts) / len(forecasts) if forecasts else 0.0
+        avg_roi = sum(_safe_float(row.get("roi_percent")) for row in financials) / len(financials) if financials else 0.0
+        total_profit = sum(_safe_float(row.get("profit_per_ha")) * _safe_float(row.get("area_ha")) for row in financials)
+        finance_coverage = len({row.get("forecast_id") for row in financials if row.get("forecast_id") is not None})
+
+        self.dashboard_metric_values["farms"].set(str(len(farms)))
+        self.dashboard_metric_notes["farms"].set(f"Зареєстровано полів: {len(fields)}")
+        self.dashboard_metric_values["fields"].set(str(len(fields)))
+        self.dashboard_metric_notes["fields"].set(f"Сумарна площа: {total_area:.1f} га")
+        self.dashboard_metric_values["forecast"].set(str(len(forecasts)))
+        self.dashboard_metric_notes["forecast"].set(
+            f"Середній прогноз: {avg_yield:.1f} ц/га" if forecasts else "Додайте прогноз, щоб побачити динаміку урожайності"
+        )
+        self.dashboard_metric_values["roi"].set(f"{avg_roi:.1f}%")
+        self.dashboard_metric_notes["roi"].set(
+            f"Потенційний прибуток: {total_profit:,.0f} грн".replace(",", " ") if financials else "Фінансові розрахунки ще не збережені"
+        )
+
+        self._draw_dashboard_area_chart(fields)
+        if financials:
+            self.dashboard_mix_title_var.set("Середні фінансові показники на гектар")
+            self.dashboard_mix_note_var.set("Порівняння середніх витрат, доходу та прибутку зі збережених фінрозрахунків")
+            self._draw_dashboard_finance_chart(financials)
+        else:
+            self.dashboard_mix_title_var.set("Активність по модулях")
+            self.dashboard_mix_note_var.set("Кількість збережених записів у кожному розділі")
+            self._draw_dashboard_activity_chart(history_rows, norm_rows, forecasts, financials)
+
+        insights = []
+        if fields:
+            largest_field = max(fields, key=lambda row: _safe_float(row.get("area_ha")))
+            insights.append(f"Найбільше поле: {largest_field.get('name') or 'Без назви'} ({_safe_float(largest_field.get('area_ha')):.1f} га)")
+        if financials:
+            best_finance = max(financials, key=lambda row: _safe_float(row.get("roi_percent")))
+            insights.append(f"Найкращий ROI: {_safe_float(best_finance.get('roi_percent')):.1f}% для {best_finance.get('crop_name') or 'культури'}")
+        elif forecasts:
+            best_forecast = max(forecasts, key=lambda row: _safe_float(row.get("yield_predicted")))
+            insights.append(
+                f"Найвищий прогноз: {_safe_float(best_forecast.get('yield_predicted')):.1f} ц/га на полі {best_forecast.get('field_name') or 'без назви'}"
+            )
+        if not insights:
+            insights.append("Почніть з додавання полів, прогнозів або фінансових розрахунків, і тут з'явиться короткий зріз господарства.")
+        self.dashboard_status_var.set("  •  ".join(insights))
+        self.dashboard_donut_title_var.set("Фінансове покриття прогнозів")
+        self.dashboard_donut_note_var.set(
+            "Показує, яка частка збережених прогнозів уже доведена до фінансового аналізу."
+            if forecasts
+            else "Додайте прогноз урожайності, щоб тут з'явився індикатор готовності."
+        )
+        self._draw_dashboard_donut(finance_coverage, len(forecasts))
 
     def _build_dashboard(self):
         self.dashboard = tk.Frame(self.content, bg=self.colors["bg"])
         self.dashboard.grid(row=0, column=0, sticky="nsew")
-        self.dashboard.columnconfigure(0, weight=1)
-        self.dashboard.columnconfigure(1, weight=1)
-        for row in range(1, 5):
+        for column in range(4):
+            self.dashboard.columnconfigure(column, weight=1)
+        for row in range(4):
             self.dashboard.rowconfigure(row, weight=1)
 
-        hero = self._panel(self.dashboard, row=0, column=0, columnspan=2, sticky="ew", pady=(0, 16))
-        tk.Label(hero, text="Працюйте через один зрозумілий екран", bg=self.colors["panel"], fg=self.colors["text"], font=("Segoe UI", 24, "bold")).pack(anchor="w")
+        hero = self._panel(self.dashboard, row=0, column=0, columnspan=4, sticky="ew", pady=(0, 16))
+        hero.columnconfigure(0, weight=1)
+        tk.Label(hero, text="Огляд господарства", bg=self.colors["panel"], fg=self.colors["text"], font=("Segoe UI", 24, "bold")).grid(row=0, column=0, sticky="w")
         tk.Label(
             hero,
-            text="Розрахунок витрати тепер винесений у головне меню разом з іншими розділами, щоб можна було швидко вибрати потрібний інструмент.",
+            text="Тут зібрані ключові показники, графіки й короткі висновки по ваших даних без зайвих великих плиток.",
             bg=self.colors["panel"],
             fg=self.colors["muted"],
             font=("Segoe UI", 11),
-            wraplength=980,
+            wraplength=1040,
             justify="left",
-        ).pack(anchor="w", pady=(8, 16))
-        ttk.Button(hero, text="Перейти до розрахунку", style="Primary.TButton", command=lambda: self.show_screen("calculator")).pack(anchor="w")
+        ).grid(row=1, column=0, sticky="w", pady=(8, 0))
+        ttk.Button(hero, text="Оновити зріз", style="Secondary.TButton", command=self.refresh_dashboard).grid(row=0, column=1, rowspan=2, sticky="e")
 
-        dashboard_cards = [
-            ("Розрахунок витрати", "Підбір витрати води, препарату і об'єму робочого розчину.", "Відкрити", lambda: self.show_screen("calculator")),
-            ("Історія", "Перегляд збережених розрахунків і видалення зайвих записів.", "Відкрити", lambda: self.show_screen("history")),
-            ("Додавання даних", "Швидке оновлення полів і препаратів у межах поточної вкладки без нового вікна.", "Відкрити вкладку", self.open_add_data),
-            ("Господарства і поля", "Керування господарствами, полями, кадастровими даними та бонітетом.", "Відкрити", lambda: self.show_screen("agro_refs")),
-            ("Культури і добрива", "Довідники культур, добрив, норм виносу та базових цін.", "Відкрити", lambda: self.show_screen("agro_dirs")),
-            ("Норми добрив", "Розрахунок норм внесення та орієнтовної собівартості на гектар.", "Відкрити", lambda: self.show_screen("agro_norms")),
-            ("Прогноз урожайності", "Прогноз урожайності на основі культури, ФАР, вологи та бонітету.", "Відкрити", lambda: self.show_screen("agro_forecast")),
-            ("Фінансові показники", "Дохід, прибуток і ROI на базі збережених прогнозів.", "Відкрити", lambda: self.show_screen("agro_finance")),
-        ]
-        for index, (title, text, button_text, command) in enumerate(dashboard_cards):
-            row = 1 + index // 2
-            column = index % 2
-            self._card(self.dashboard, title, text, button_text, command, row, column)
+        self.dashboard_metric_values = {
+            "farms": tk.StringVar(value="0"),
+            "fields": tk.StringVar(value="0"),
+            "forecast": tk.StringVar(value="0"),
+            "roi": tk.StringVar(value="0.0%"),
+        }
+        self.dashboard_metric_notes = {
+            "farms": tk.StringVar(value=""),
+            "fields": tk.StringVar(value=""),
+            "forecast": tk.StringVar(value=""),
+            "roi": tk.StringVar(value=""),
+        }
+
+        self._metric_card(self.dashboard, "Господарства", self.dashboard_metric_values["farms"], self.dashboard_metric_notes["farms"], self.colors["accent"], 1, 0)
+        self._metric_card(self.dashboard, "Поля", self.dashboard_metric_values["fields"], self.dashboard_metric_notes["fields"], self.colors["accent2"], 1, 1)
+        self._metric_card(self.dashboard, "Прогнози", self.dashboard_metric_values["forecast"], self.dashboard_metric_notes["forecast"], "#d97706", 1, 2)
+        self._metric_card(self.dashboard, "Середній ROI", self.dashboard_metric_values["roi"], self.dashboard_metric_notes["roi"], "#c55a11", 1, 3)
+
+        area_panel = self._panel(self.dashboard, row=2, column=0, columnspan=2, sticky="nsew", pady=(0, 16), padx=(0, 8))
+        tk.Label(area_panel, text="Найбільші поля за площею", bg=self.colors["panel"], fg=self.colors["text"], font=("Segoe UI", 17, "bold")).pack(anchor="w")
+        tk.Label(area_panel, text="П'ять полів із найбільшою площею в гектарах.", bg=self.colors["panel"], fg=self.colors["muted"], font=("Segoe UI", 10)).pack(anchor="w", pady=(6, 14))
+        self.dashboard_area_canvas = tk.Canvas(area_panel, width=560, height=250, bg=self.colors["panel"], highlightthickness=0)
+        self.dashboard_area_canvas.pack(fill="both", expand=True)
+
+        mix_panel = self._panel(self.dashboard, row=2, column=2, columnspan=2, sticky="nsew", pady=(0, 16), padx=(8, 0))
+        self.dashboard_mix_title_var = tk.StringVar(value="Активність по модулях")
+        self.dashboard_mix_note_var = tk.StringVar(value="")
+        tk.Label(mix_panel, textvariable=self.dashboard_mix_title_var, bg=self.colors["panel"], fg=self.colors["text"], font=("Segoe UI", 17, "bold")).pack(anchor="w")
+        tk.Label(mix_panel, textvariable=self.dashboard_mix_note_var, bg=self.colors["panel"], fg=self.colors["muted"], font=("Segoe UI", 10), wraplength=520, justify="left").pack(anchor="w", pady=(6, 14))
+        self.dashboard_mix_canvas = tk.Canvas(mix_panel, width=560, height=250, bg=self.colors["panel"], highlightthickness=0)
+        self.dashboard_mix_canvas.pack(fill="both", expand=True)
+
+        status_panel = self._panel(self.dashboard, row=3, column=0, columnspan=2, sticky="nsew", padx=(0, 8))
+        tk.Label(status_panel, text="Що привертає увагу", bg=self.colors["panel"], fg=self.colors["text"], font=("Segoe UI", 17, "bold")).pack(anchor="w")
+        self.dashboard_status_var = tk.StringVar(value="Статистика оновиться автоматично після завантаження даних.")
+        tk.Label(status_panel, textvariable=self.dashboard_status_var, bg=self.colors["panel"], fg=self.colors["muted"], font=("Segoe UI", 11), wraplength=540, justify="left").pack(anchor="w", pady=(10, 0))
+
+        donut_panel = self._panel(self.dashboard, row=3, column=2, sticky="nsew", padx=8)
+        donut_panel.columnconfigure(0, weight=1)
+        self.dashboard_donut_title_var = tk.StringVar(value="Фінансове покриття прогнозів")
+        self.dashboard_donut_note_var = tk.StringVar(value="")
+        tk.Label(donut_panel, textvariable=self.dashboard_donut_title_var, bg=self.colors["panel"], fg=self.colors["text"], font=("Segoe UI", 17, "bold")).grid(row=0, column=0, sticky="w")
+        tk.Label(donut_panel, textvariable=self.dashboard_donut_note_var, bg=self.colors["panel"], fg=self.colors["muted"], font=("Segoe UI", 10), wraplength=230, justify="left").grid(row=1, column=0, sticky="w", pady=(6, 12))
+        self.dashboard_donut_canvas = tk.Canvas(donut_panel, width=250, height=230, bg=self.colors["panel"], highlightthickness=0)
+        self.dashboard_donut_canvas.grid(row=2, column=0, sticky="nsew")
+
+        clock_panel = self._panel(self.dashboard, row=3, column=3, sticky="nsew", padx=(8, 0))
+        clock_panel.columnconfigure(0, weight=1)
+        tk.Label(clock_panel, text="Календар і час", bg=self.colors["panel"], fg=self.colors["text"], font=("Segoe UI", 17, "bold")).grid(row=0, column=0, sticky="w")
+        tk.Label(clock_panel, text="Поточна дата, живий годинник і календар поточного місяця.", bg=self.colors["panel"], fg=self.colors["muted"], font=("Segoe UI", 10), wraplength=240, justify="left").grid(row=1, column=0, sticky="w", pady=(6, 14))
+
+        self.dashboard_time_var = tk.StringVar(value="--:--:--")
+        self.dashboard_date_var = tk.StringVar(value="")
+        self.dashboard_clock_title_var = tk.StringVar(value="")
+
+        tk.Label(clock_panel, textvariable=self.dashboard_time_var, bg=self.colors["panel"], fg=self.colors["accent2"], font=("Segoe UI", 28, "bold")).grid(row=2, column=0, sticky="w")
+        tk.Label(clock_panel, textvariable=self.dashboard_date_var, bg=self.colors["panel"], fg=self.colors["text"], font=("Segoe UI", 11)).grid(row=3, column=0, sticky="w", pady=(4, 12))
+        tk.Label(clock_panel, textvariable=self.dashboard_clock_title_var, bg=self.colors["panel"], fg=self.colors["muted"], font=("Segoe UI", 10, "bold")).grid(row=4, column=0, sticky="w", pady=(0, 8))
+
+        self.dashboard_calendar_grid = tk.Frame(clock_panel, bg=self.colors["panel"])
+        self.dashboard_calendar_grid.grid(row=5, column=0, sticky="nw")
+
+        self.refresh_dashboard()
+        self._update_dashboard_clock()
 
     def _build_calculator(self):
         self.calculator = tk.Frame(self.content, bg=self.colors["bg"])
@@ -1871,7 +2526,7 @@ class AgroCalcApp:
         buttons.columnconfigure(2, weight=1)
         ttk.Button(buttons, text="Розрахувати", style="Primary.TButton", command=self.calculate).grid(row=0, column=0, sticky="ew", padx=(0, 6))
         ttk.Button(buttons, text="Зберегти", style="Secondary.TButton", command=self.save_data).grid(row=0, column=1, sticky="ew", padx=6)
-        ttk.Button(buttons, text="Очистити", style="TButton", command=self.reset_calculator).grid(row=0, column=2, sticky="ew", padx=(6, 0))
+        ttk.Button(buttons, text="Очистити", style="Danger.TButton", command=self.reset_calculator).grid(row=0, column=2, sticky="ew", padx=(6, 0))
 
         right = tk.Frame(self.calculator, bg=self.colors["bg"])
         right.grid(row=0, column=1, sticky="nsew", padx=(10, 0))
@@ -1933,18 +2588,6 @@ class AgroCalcApp:
         ttk.Button(buttons, text="Видалити вибране", style="Danger.TButton", command=self.delete_selected_history).grid(row=0, column=0, sticky="ew", padx=(0, 6))
         ttk.Button(buttons, text="Перейти до розрахунку", style="Primary.TButton", command=lambda: self.show_screen("calculator")).grid(row=0, column=1, sticky="ew", padx=(6, 0))
 
-    def _build_add_data(self):
-        self.add_data = tk.Frame(self.content, bg=self.colors["bg"])
-        self.add_data.grid(row=0, column=0, sticky="nsew")
-        self.add_data.columnconfigure(0, weight=1)
-        self.add_data.rowconfigure(0, weight=1)
-
-        self.add_data_view = AddDataView(
-            self.add_data,
-            on_data_changed=self.refresh_reference_data,
-        )
-        self.add_data_view.grid(row=0, column=0, sticky="nsew")
-
     def _build_agro_modules(self):
         self.agro = tk.Frame(self.content, bg=self.colors["bg"])
         self.agro.grid(row=0, column=0, sticky="nsew")
@@ -1983,23 +2626,22 @@ class AgroCalcApp:
         self.var_speed.trace_add("write", self.update_water_flow)
 
     def refresh_reference_data(self):
-        self.field_data = отримати_поля()
+        self.field_data = отримати_агро_поля()
         self.prep_data = отримати_препарати()
         self.nozzle_data = отримати_форсунки()
 
-        self.combo_field["values"] = ["Не вказано поле"] + [name for _, name, _ in self.field_data]
+        self.combo_field["values"] = ["Не вказано поле"] + [field["name"] for field in self.field_data]
         self.combo_prep["values"] = ["Не вказано препарат"] + [name for _, name, _, _ in self.prep_data]
         self.combo_nozzle["values"] = ["Оберіть форсунку"] + sorted({name for _, name, _, _, _ in self.nozzle_data})
-        if hasattr(self, "add_data_view"):
-            self.add_data_view.refresh_all()
         self.refresh_history()
+        self.refresh_dashboard()
 
     def update_area(self, *args):
         value = self.var_field.get()
         self.entry_area.delete(0, tk.END)
-        for _, name, area in self.field_data:
-            if name == value:
-                self.entry_area.insert(0, str(area))
+        for field in self.field_data:
+            if field["name"] == value:
+                self.entry_area.insert(0, str(field["area_ares"]))
                 break
 
     def update_rate(self, *args):
@@ -2073,6 +2715,7 @@ class AgroCalcApp:
             self.history_tree.delete(item)
         for row in отримати_історію():
             self.history_tree.insert("", "end", values=row)
+        self.refresh_dashboard()
 
     def delete_selected_history(self):
         selected = self.history_tree.selection()
@@ -2085,6 +2728,7 @@ class AgroCalcApp:
             record_id = self.history_tree.item(item)["values"][0]
             видалити_з_історії(record_id)
             self.history_tree.delete(item)
+        self.refresh_dashboard()
 
     def reset_calculator(self):
         self.var_field.set("Не вказано поле")
@@ -2098,15 +2742,12 @@ class AgroCalcApp:
         self.summary_flow.config(text="0.00 л/га")
         self.result_label.config(text="Тут з'явиться підсумок розрахунку.\n\nОберіть параметри та натисніть «Розрахувати».")
 
-    def open_add_data(self):
-        self.show_screen("add_data")
-
     def show_agro_section(self, section_name):
         reverse_map = {value: key for key, value in self.agro_screen_map.items()}
         self.show_screen(reverse_map[section_name])
 
     def show_screen(self, name):
-        for frame in (self.dashboard, self.calculator, self.history, self.add_data, self.agro):
+        for frame in (self.dashboard, self.calculator, self.history, self.agro):
             frame.grid_remove()
         if name in self.agro_screen_map:
             self.agro.grid()
@@ -2117,15 +2758,14 @@ class AgroCalcApp:
                 "dashboard": self.dashboard,
                 "calculator": self.calculator,
                 "history": self.history,
-                "add_data": self.add_data,
             }[name].grid()
 
         for key, button in self.nav_buttons.items():
             button.configure(bg=self.colors["side_active"] if key == name else self.colors["side"])
+        if name == "dashboard":
+            self.refresh_dashboard()
         if name == "history":
             self.refresh_history()
-        elif name == "add_data":
-            self.add_data_view.refresh_all()
 
     def run(self):
         self.root.mainloop()

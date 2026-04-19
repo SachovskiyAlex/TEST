@@ -543,6 +543,9 @@ def отримати_історію_норм():
         dictionary=True,
     )
 
+def видалити_розрахунок_норми(calc_id: int):
+    _execute("DELETE FROM calculations_norms WHERE calc_id = %s", (calc_id,))
+
 
 def зберегти_прогноз(field_id: int, crop_id: int, yield_predicted: float,
                     far: float, moisture: float, method: str, forecast_date: str):
@@ -621,6 +624,10 @@ def отримати_прогноз_за_id(forecast_id: int):
     )
     return rows[0] if rows else None
 
+def видалити_прогноз_за_id(forecast_id: int):
+    _execute("DELETE FROM financials WHERE forecast_id = %s", (forecast_id,))
+    _execute("DELETE FROM yield_forecasts WHERE forecast_id = %s", (forecast_id,))
+
 
 def зберегти_фінансовий_розрахунок(forecast_id: int, cost_per_ha: float,
                                  revenue_per_ha: float, profit_per_ha: float,
@@ -660,3 +667,6 @@ def отримати_фінансові_розрахунки():
         fetch=True,
         dictionary=True,
     )
+
+def видалити_фінансовий_розрахунок(fin_id: int):
+    _execute("DELETE FROM financials WHERE fin_id = %s", (fin_id,))
