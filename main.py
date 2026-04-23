@@ -15,7 +15,7 @@ try:
 except ImportError:
     TkinterMapView = None
 
-from db import (
+from database import (
     init_database,
     додати_господарство,
     додати_поле,
@@ -60,7 +60,7 @@ def показати_екранну_клавіатуру(event=None):
             print(f"Не вдалося запустити клавіатуру: {exc}")
 
 
-from db import видалити_з_історії
+from database import видалити_з_історії
 
 
 def _safe_float(value, default: float = 0.0) -> float:
@@ -3120,6 +3120,18 @@ class AgroCalcApp:
         combo.grid(row=row, column=1, sticky="ew", pady=6)
         return combo
 
+    def _handle_paste_shortcut(self, event):
+        widget = event.widget
+        if widget is None:
+            return None
+        if widget.winfo_class() not in {"Entry", "TEntry", "Text", "Spinbox", "TCombobox"}:
+            return None
+        try:
+            widget.event_generate("<<Paste>>")
+            return "break"
+        except tk.TclError:
+            return None
+
     def _bind_events(self):
         self.var_field.trace_add("write", self.update_area)
         self.var_prep.trace_add("write", self.update_rate)
@@ -3127,6 +3139,9 @@ class AgroCalcApp:
         self.var_pressure.trace_add("write", self.update_water_flow)
         self.var_speed.trace_add("write", self.update_water_flow)
         self.root.bind("<Configure>", self._on_root_configure)
+        self.root.bind_all("<Control-v>", self._handle_paste_shortcut, add="+")
+        self.root.bind_all("<Control-V>", self._handle_paste_shortcut, add="+")
+        self.root.bind_all("<Shift-Insert>", self._handle_paste_shortcut, add="+")
 
     def refresh_reference_data(self):
         self.field_data = отримати_агро_поля()

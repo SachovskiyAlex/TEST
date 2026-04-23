@@ -2,7 +2,7 @@
 
 
 a = Analysis(
-    ['AgroCalc.py'],
+    ['main.py'],
     pathex=[],
     binaries=[],
     datas=[],
