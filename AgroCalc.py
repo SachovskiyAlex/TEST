@@ -11,10 +11,8 @@ from tkinter import messagebox, ttk
 import requests
 
 try:
-    import tkintermapview
     from tkintermapview import TkinterMapView
 except ImportError:
-    tkintermapview = None
     TkinterMapView = None
 
 from db import (
@@ -60,6 +58,9 @@ def показати_екранну_клавіатуру(event=None):
             ctypes.windll.shell32.ShellExecuteW(None, "open", path, None, None, 1)
         except Exception as exc:
             print(f"Не вдалося запустити клавіатуру: {exc}")
+
+
+from db import видалити_з_історії
 
 
 def _safe_float(value, default: float = 0.0) -> float:
@@ -158,6 +159,50 @@ def _create_panel(parent, *, bg: str, border: str, padding: tuple[int, int] = (1
     return panel
 
 
+def _create_scrollable_content(parent, *, bg: str):
+    parent.columnconfigure(0, weight=1)
+    parent.rowconfigure(0, weight=1)
+
+    host = tk.Frame(parent, bg=bg)
+    host.grid(row=0, column=0, sticky="nsew")
+    host.columnconfigure(0, weight=1)
+    host.rowconfigure(0, weight=1)
+
+    canvas = tk.Canvas(host, bg=bg, highlightthickness=0, bd=0)
+    scrollbar = ttk.Scrollbar(host, orient="vertical", command=canvas.yview)
+    canvas.configure(yscrollcommand=scrollbar.set)
+
+    content = tk.Frame(canvas, bg=bg)
+    window_id = canvas.create_window((0, 0), window=content, anchor="nw")
+
+    canvas.grid(row=0, column=0, sticky="nsew")
+    scrollbar.grid(row=0, column=1, sticky="ns")
+
+    def _sync_scrollregion(_event=None):
+        canvas.configure(scrollregion=canvas.bbox("all"))
+
+    def _sync_width(event):
+        canvas.itemconfigure(window_id, width=event.width)
+
+    def _on_mousewheel(event):
+        delta = int(-event.delta / 120)
+        if delta:
+            canvas.yview_scroll(delta, "units")
+
+    def _bind_mousewheel(_event):
+        canvas.bind_all("<MouseWheel>", _on_mousewheel)
+
+    def _unbind_mousewheel(_event):
+        canvas.unbind_all("<MouseWheel>")
+
+    content.bind("<Configure>", _sync_scrollregion)
+    canvas.bind("<Configure>", _sync_width)
+    host.bind("<Enter>", _bind_mousewheel, add="+")
+    host.bind("<Leave>", _unbind_mousewheel, add="+")
+
+    return canvas, content
+
+
 def _create_tree_widget(
     parent,
     columns: list[tuple[str, str, int]],
@@ -210,30 +255,51 @@ def _selected_first_tree_value(tree: ttk.Treeview):
     return values[0] if values else None
 
 
-def _clear_entries(*entries: tk.Entry):
-    for entry in entries:
-        entry.delete(0, tk.END)
+def _widget_exists(widget) -> bool:
+    try:
+        return widget is not None and bool(int(widget.winfo_exists()))
+    except Exception:
+        return False
 
 
-class AgroModulesView(tk.Frame):
-    def __init__(
-        self,
-        master=None,
-        on_close_callback=None,
-        on_back_callback=None,
-        show_sidebar: bool = True,
-        show_header: bool = True,
-        show_intro: bool = True,
-    ):
-        super().__init__(master)
-        self.on_close_callback = on_close_callback
-        self.on_back_callback = on_back_callback
-        self.show_sidebar = show_sidebar
-        self.show_header = show_header
-        self.show_intro = show_intro
-        self.configure(bg="#eef3f8")
-
-        self.colors = {
+THEME_PRESETS = {
+    "light": {
+        "app": {
+            "bg": "#edf3f8",
+            "panel": "#ffffff",
+            "panel2": "#f5f8fb",
+            "side": "#18384c",
+            "side_active": "#245d7e",
+            "side_hint": "#b8d0df",
+            "text": "#173042",
+            "muted": "#668196",
+            "accent": "#2d8a67",
+            "accent2": "#0f6cbd",
+            "accent_warm": "#d97706",
+            "danger": "#c55a11",
+            "border": "#d8e1ea",
+            "button_bg": "#ffffff",
+            "button_hover": "#eef4f8",
+            "button_pressed": "#e1ebf3",
+            "button_disabled_text": "#8aa0b2",
+            "primary_hover": "#247252",
+            "primary_pressed": "#1d6246",
+            "primary_disabled": "#99c0b0",
+            "primary_disabled_text": "#eff7f4",
+            "secondary_hover": "#0b5c9d",
+            "secondary_pressed": "#084c82",
+            "secondary_disabled": "#9db8d6",
+            "secondary_disabled_text": "#f2f6fb",
+            "danger_hover": "#a44a0d",
+            "danger_pressed": "#8d3f09",
+            "danger_disabled": "#d9b29a",
+            "danger_disabled_text": "#fbf3ef",
+            "chart_grid": "#edf3f8",
+            "chart_track": "#edf3f8",
+            "chart_ring": "#e8eff5",
+            "calendar_today_bg": "#dff1ea",
+        },
+        "agro": {
             "bg": "#eef3f8",
             "panel": "#ffffff",
             "panel_alt": "#f5f8fb",
@@ -245,7 +311,101 @@ class AgroModulesView(tk.Frame):
             "danger": "#c55a11",
             "sidebar": "#18384c",
             "sidebar_active": "#245d7e",
-        }
+            "sidebar_hint": "#b8d0df",
+            "button_hover": "#247252",
+            "button_pressed": "#1d6246",
+            "button_disabled": "#99c0b0",
+            "button_disabled_text": "#eff7f4",
+            "tree_bg": "#ffffff",
+            "tree_heading_bg": "#e9f0f6",
+            "notebook_selected": "#ffffff",
+        },
+    },
+    "dark": {
+        "app": {
+            "bg": "#111821",
+            "panel": "#182430",
+            "panel2": "#21313f",
+            "side": "#0b1118",
+            "side_active": "#173247",
+            "side_hint": "#89a7ba",
+            "text": "#edf4fa",
+            "muted": "#a4b8c7",
+            "accent": "#45b384",
+            "accent2": "#58a9e8",
+            "accent_warm": "#f0a444",
+            "danger": "#db7a45",
+            "border": "#324756",
+            "button_bg": "#21313f",
+            "button_hover": "#2a3c4d",
+            "button_pressed": "#32495d",
+            "button_disabled_text": "#6f8596",
+            "primary_hover": "#36946b",
+            "primary_pressed": "#2b7b59",
+            "primary_disabled": "#4b6f61",
+            "primary_disabled_text": "#d7efe6",
+            "secondary_hover": "#4792c9",
+            "secondary_pressed": "#397cab",
+            "secondary_disabled": "#547a95",
+            "secondary_disabled_text": "#e2eef7",
+            "danger_hover": "#c56a39",
+            "danger_pressed": "#ad5a2f",
+            "danger_disabled": "#8f6b5c",
+            "danger_disabled_text": "#f6e7e0",
+            "chart_grid": "#243545",
+            "chart_track": "#243545",
+            "chart_ring": "#243545",
+            "calendar_today_bg": "#1c4032",
+        },
+        "agro": {
+            "bg": "#111821",
+            "panel": "#182430",
+            "panel_alt": "#21313f",
+            "border": "#324756",
+            "text": "#edf4fa",
+            "muted": "#a4b8c7",
+            "accent": "#45b384",
+            "accent_alt": "#58a9e8",
+            "danger": "#db7a45",
+            "sidebar": "#0b1118",
+            "sidebar_active": "#173247",
+            "sidebar_hint": "#89a7ba",
+            "button_hover": "#36946b",
+            "button_pressed": "#2b7b59",
+            "button_disabled": "#4b6f61",
+            "button_disabled_text": "#d7efe6",
+            "tree_bg": "#182430",
+            "tree_heading_bg": "#243545",
+            "notebook_selected": "#21313f",
+        },
+    },
+}
+
+
+def _theme_colors(theme_name: str, section: str) -> dict[str, str]:
+    theme_key = theme_name if theme_name in THEME_PRESETS else "light"
+    return dict(THEME_PRESETS[theme_key][section])
+
+
+class AgroModulesView(tk.Frame):
+    def __init__(
+        self,
+        master=None,
+        on_close_callback=None,
+        on_back_callback=None,
+        show_sidebar: bool = True,
+        show_header: bool = True,
+        show_intro: bool = True,
+        colors: dict[str, str] | None = None,
+    ):
+        super().__init__(master)
+        self.on_close_callback = on_close_callback
+        self.on_back_callback = on_back_callback
+        self.show_sidebar = show_sidebar
+        self.show_header = show_header
+        self.show_intro = show_intro
+        self.colors = dict(colors or _theme_colors("light", "agro"))
+        self.configure(bg=self.colors["bg"])
 
         self.farm_map: dict[str, int | None] = {}
         self.field_map: dict[str, int] = {}
@@ -269,6 +429,7 @@ class AgroModulesView(tk.Frame):
             self.style.theme_use("clam")
         except tk.TclError:
             pass
+        self._responsive_mode = None
         self._configure_styles()
 
         self._build_ui()
@@ -326,25 +487,34 @@ class AgroModulesView(tk.Frame):
         )
         self.style.map(
             "Modern.TButton",
-            background=[("active", "#247252"), ("pressed", "#1d6246"), ("disabled", "#99c0b0")],
-            foreground=[("disabled", "#eff7f4")],
+            background=[
+                ("active", self.colors["button_hover"]),
+                ("pressed", self.colors["button_pressed"]),
+                ("disabled", self.colors["button_disabled"]),
+            ],
+            foreground=[("disabled", self.colors["button_disabled_text"])],
         )
         self.style.configure(
             "Treeview",
             rowheight=30,
             font=("Segoe UI", 10),
-            background="#ffffff",
-            fieldbackground="#ffffff",
+            background=self.colors["tree_bg"],
+            fieldbackground=self.colors["tree_bg"],
+            foreground=self.colors["text"],
         )
         self.style.configure(
             "Treeview.Heading",
             font=("Segoe UI", 10, "bold"),
-            background="#e9f0f6",
+            background=self.colors["tree_heading_bg"],
             foreground=self.colors["text"],
         )
         self.style.configure("TNotebook", background=self.colors["bg"], borderwidth=0)
         self.style.configure("TNotebook.Tab", padding=(16, 10), font=("Segoe UI", 10, "bold"))
-        self.style.map("TNotebook.Tab", background=[("selected", "#ffffff")], foreground=[("selected", self.colors["text"])])
+        self.style.map(
+            "TNotebook.Tab",
+            background=[("selected", self.colors["notebook_selected"])],
+            foreground=[("selected", self.colors["text"])],
+        )
         self.style.configure("TCombobox", padding=6)
 
     # ------------------------------------------------------------------
@@ -441,7 +611,13 @@ class AgroModulesView(tk.Frame):
         top = tk.Frame(parent, bg=self.colors["sidebar"])
         top.pack(fill="x", padx=18, pady=(24, 26))
         tk.Label(top, text="Агро-модулі", bg=self.colors["sidebar"], fg="white", font=("Segoe UI", 22, "bold")).pack(anchor="w")
-        tk.Label(top, text="Оберіть потрібний розділ", bg=self.colors["sidebar"], fg="#b8d0df", font=("Segoe UI", 10)).pack(anchor="w", pady=(6, 0))
+        tk.Label(
+            top,
+            text="Оберіть потрібний розділ",
+            bg=self.colors["sidebar"],
+            fg=self.colors["sidebar_hint"],
+            font=("Segoe UI", 10),
+        ).pack(anchor="w", pady=(6, 0))
 
         self.section_buttons = {}
         for key, label in [
@@ -569,6 +745,77 @@ class AgroModulesView(tk.Frame):
         for key, button in self.section_buttons.items():
             button.configure(bg=self.colors["sidebar_active"] if key == name else self.colors["sidebar"])
 
+    def apply_responsive_layout(self, available_width: int):
+        mode = "wide" if available_width >= 1320 else "compact"
+        if mode == self._responsive_mode:
+            return
+        self._responsive_mode = mode
+        self._apply_refs_layout(mode)
+        self._apply_field_area_layout(mode)
+
+    def _apply_refs_layout(self, mode: str):
+        required_widgets = [
+            getattr(self, "refs_top", None),
+            getattr(self, "refs_bottom", None),
+            getattr(self, "refs_farm_box", None),
+            getattr(self, "refs_field_box", None),
+            getattr(self, "refs_farm_tree_box", None),
+            getattr(self, "refs_field_tree_box", None),
+        ]
+        if not all(_widget_exists(widget) for widget in required_widgets):
+            return
+
+        if mode == "wide":
+            self.refs_top.columnconfigure(0, weight=1)
+            self.refs_top.columnconfigure(1, weight=1)
+            self.refs_top.rowconfigure(0, weight=1)
+            self.refs_top.rowconfigure(1, weight=0)
+            self.refs_farm_box.grid_configure(row=0, column=0, padx=(0, 8), pady=0)
+            self.refs_field_box.grid_configure(row=0, column=1, padx=(8, 0), pady=0)
+
+            self.refs_bottom.columnconfigure(0, weight=1)
+            self.refs_bottom.columnconfigure(1, weight=2)
+            self.refs_bottom.rowconfigure(0, weight=1)
+            self.refs_bottom.rowconfigure(1, weight=0)
+            self.refs_farm_tree_box.grid_configure(row=0, column=0, padx=(0, 8), pady=0)
+            self.refs_field_tree_box.grid_configure(row=0, column=1, padx=(8, 0), pady=0)
+            return
+
+        self.refs_top.columnconfigure(0, weight=1)
+        self.refs_top.columnconfigure(1, weight=0)
+        self.refs_top.rowconfigure(0, weight=1)
+        self.refs_top.rowconfigure(1, weight=1)
+        self.refs_farm_box.grid_configure(row=0, column=0, padx=0, pady=(0, 10))
+        self.refs_field_box.grid_configure(row=1, column=0, padx=0, pady=0)
+
+        self.refs_bottom.columnconfigure(0, weight=1)
+        self.refs_bottom.columnconfigure(1, weight=0)
+        self.refs_bottom.rowconfigure(0, weight=1)
+        self.refs_bottom.rowconfigure(1, weight=1)
+        self.refs_farm_tree_box.grid_configure(row=0, column=0, padx=0, pady=(0, 10))
+        self.refs_field_tree_box.grid_configure(row=1, column=0, padx=0, pady=0)
+
+    def _apply_field_area_layout(self, mode: str):
+        if not hasattr(self, "field_area_body"):
+            return
+
+        controls_pad = (0, 10) if mode == "wide" else (0, 0)
+        map_pad = (10, 0) if mode == "wide" else (0, 0)
+
+        if mode == "wide":
+            self.field_area_body.columnconfigure(0, weight=0)
+            self.field_area_body.columnconfigure(1, weight=1)
+            self.field_area_body.rowconfigure(0, weight=1)
+            self.field_area_controls.grid_configure(row=0, column=0, sticky="ns", padx=controls_pad, pady=0)
+            self.field_area_map_box.grid_configure(row=0, column=1, sticky="nsew", padx=map_pad, pady=0)
+        else:
+            self.field_area_body.columnconfigure(0, weight=1)
+            self.field_area_body.columnconfigure(1, weight=0)
+            self.field_area_body.rowconfigure(0, weight=0)
+            self.field_area_body.rowconfigure(1, weight=1)
+            self.field_area_controls.grid_configure(row=0, column=0, sticky="ew", padx=0, pady=(0, 10))
+            self.field_area_map_box.grid_configure(row=1, column=0, sticky="nsew", padx=0, pady=0)
+
     def _notify_host_data_changed(self):
         if callable(self.on_close_callback):
             self.on_close_callback()
@@ -671,7 +918,11 @@ class AgroModulesView(tk.Frame):
         )
 
     def _build_field_area_tab(self):
-        intro = self._create_card(self.tab_field_area)
+        self.tab_field_area.columnconfigure(0, weight=1)
+        self.tab_field_area.rowconfigure(0, weight=1)
+        _, field_area_page = _create_scrollable_content(self.tab_field_area, bg=self.colors["bg"])
+
+        intro = self._create_card(field_area_page)
         self._add_card_header(
             intro,
             "Площа поля",
@@ -679,15 +930,17 @@ class AgroModulesView(tk.Frame):
         )
         intro.pack(fill="x", pady=(0, 12))
 
-        body = ttk.Frame(self.tab_field_area, style="App.TFrame")
+        body = ttk.Frame(field_area_page, style="App.TFrame")
         body.pack(fill="both", expand=True)
         body.columnconfigure(0, weight=0)
         body.columnconfigure(1, weight=1)
         body.rowconfigure(0, weight=1)
+        self.field_area_body = body
 
         controls = self._create_card(body)
         controls.grid(row=0, column=0, sticky="ns", padx=(0, 10))
         controls.columnconfigure(1, weight=1)
+        self.field_area_controls = controls
         self._add_card_header(
             controls,
             "Керування",
@@ -765,6 +1018,7 @@ class AgroModulesView(tk.Frame):
         map_box.grid(row=0, column=1, sticky="nsew", padx=(10, 0))
         map_box.columnconfigure(0, weight=1)
         map_box.rowconfigure(1, weight=1)
+        self.field_area_map_box = map_box
         self._add_card_header(
             map_box,
             "Карта поля",
@@ -795,6 +1049,8 @@ class AgroModulesView(tk.Frame):
             command=self.add_field_area_point,
             pass_coords=True,
         )
+
+        self.apply_responsive_layout(self.winfo_width() or 1600)
 
     def change_field_area_map_style(self, event=None):
         if TkinterMapView is None or not hasattr(self, "field_area_map"):
@@ -1881,91 +2137,19 @@ class AgroCalcApp:
         self._init_db()
         self.root = tk.Tk()
         self.root.title("AgroCalc")
-        self.root.geometry("1600x980")
-        self.root.minsize(1380, 860)
-        self.root.configure(bg="#edf3f8")
-
-        self.colors = {
-            "bg": "#edf3f8",
-            "panel": "#ffffff",
-            "panel2": "#f5f8fb",
-            "side": "#18384c",
-            "side_active": "#245d7e",
-            "text": "#173042",
-            "muted": "#668196",
-            "accent": "#2d8a67",
-            "accent2": "#0f6cbd",
-            "border": "#d8e1ea",
-        }
+        self.theme_name = "light"
+        self.current_screen = "dashboard"
+        self._resize_after_id = None
+        self._load_theme_palette(self.theme_name)
+        self._configure_window()
+        self.root.configure(bg=self.colors["bg"])
 
         self.style = ttk.Style(self.root)
         try:
             self.style.theme_use("clam")
         except tk.TclError:
             pass
-        self.style.configure(
-            "TButton",
-            font=("Segoe UI", 10, "bold"),
-            padding=(14, 10),
-            background="#ffffff",
-            foreground=self.colors["text"],
-            borderwidth=0,
-            focusthickness=0,
-            focuscolor=self.colors["accent2"],
-        )
-        self.style.map(
-            "TButton",
-            background=[("active", "#eef4f8"), ("pressed", "#e1ebf3")],
-            foreground=[("disabled", "#8aa0b2")],
-        )
-        self.style.configure(
-            "Primary.TButton",
-            font=("Segoe UI", 10, "bold"),
-            padding=(14, 10),
-            background=self.colors["accent"],
-            foreground="white",
-            borderwidth=0,
-            focusthickness=0,
-            focuscolor=self.colors["accent"],
-        )
-        self.style.map(
-            "Primary.TButton",
-            background=[("active", "#247252"), ("pressed", "#1d6246"), ("disabled", "#99c0b0")],
-            foreground=[("disabled", "#eff7f4")],
-        )
-        self.style.configure(
-            "Secondary.TButton",
-            font=("Segoe UI", 10, "bold"),
-            padding=(14, 10),
-            background=self.colors["accent2"],
-            foreground="white",
-            borderwidth=0,
-            focusthickness=0,
-            focuscolor=self.colors["accent2"],
-        )
-        self.style.map(
-            "Secondary.TButton",
-            background=[("active", "#0b5c9d"), ("pressed", "#084c82"), ("disabled", "#9db8d6")],
-            foreground=[("disabled", "#f2f6fb")],
-        )
-        self.style.configure(
-            "Danger.TButton",
-            font=("Segoe UI", 10, "bold"),
-            padding=(14, 10),
-            background="#c55a11",
-            foreground="white",
-            borderwidth=0,
-            focusthickness=0,
-            focuscolor="#c55a11",
-        )
-        self.style.map(
-            "Danger.TButton",
-            background=[("active", "#a44a0d"), ("pressed", "#8d3f09"), ("disabled", "#d9b29a")],
-            foreground=[("disabled", "#fbf3ef")],
-        )
-        self.style.configure("Treeview", rowheight=32, font=("Segoe UI", 10))
-        self.style.configure("Treeview.Heading", font=("Segoe UI", 10, "bold"))
-        self.style.configure("TCombobox", padding=6)
+        self._configure_styles()
 
         self.field_data = []
         self.prep_data = []
@@ -1991,6 +2175,113 @@ class AgroCalcApp:
         self.refresh_reference_data()
         self.show_screen("dashboard")
 
+    def _load_theme_palette(self, theme_name: str):
+        self.theme_name = theme_name if theme_name in THEME_PRESETS else "light"
+        self.colors = _theme_colors(self.theme_name, "app")
+        self.agro_colors = _theme_colors(self.theme_name, "agro")
+
+    def _configure_window(self):
+        screen_width = self.root.winfo_screenwidth()
+        screen_height = self.root.winfo_screenheight()
+        target_width = min(max(int(screen_width * 0.9), 1100), 1720)
+        target_height = min(max(int(screen_height * 0.9), 720), 1040)
+        min_width = min(target_width, max(980, int(screen_width * 0.68)))
+        min_height = min(target_height, max(680, int(screen_height * 0.68)))
+        offset_x = max((screen_width - target_width) // 2, 0)
+        offset_y = max((screen_height - target_height) // 2, 0)
+
+        self.root.geometry(f"{target_width}x{target_height}+{offset_x}+{offset_y}")
+        self.root.minsize(min_width, min_height)
+
+    def _configure_styles(self):
+        self.style.configure(
+            "TButton",
+            font=("Segoe UI", 10, "bold"),
+            padding=(14, 10),
+            background=self.colors["button_bg"],
+            foreground=self.colors["text"],
+            borderwidth=0,
+            focusthickness=0,
+            focuscolor=self.colors["accent2"],
+        )
+        self.style.map(
+            "TButton",
+            background=[("active", self.colors["button_hover"]), ("pressed", self.colors["button_pressed"])],
+            foreground=[("disabled", self.colors["button_disabled_text"])],
+        )
+        self.style.configure(
+            "Primary.TButton",
+            font=("Segoe UI", 10, "bold"),
+            padding=(14, 10),
+            background=self.colors["accent"],
+            foreground="white",
+            borderwidth=0,
+            focusthickness=0,
+            focuscolor=self.colors["accent"],
+        )
+        self.style.map(
+            "Primary.TButton",
+            background=[
+                ("active", self.colors["primary_hover"]),
+                ("pressed", self.colors["primary_pressed"]),
+                ("disabled", self.colors["primary_disabled"]),
+            ],
+            foreground=[("disabled", self.colors["primary_disabled_text"])],
+        )
+        self.style.configure(
+            "Secondary.TButton",
+            font=("Segoe UI", 10, "bold"),
+            padding=(14, 10),
+            background=self.colors["accent2"],
+            foreground="white",
+            borderwidth=0,
+            focusthickness=0,
+            focuscolor=self.colors["accent2"],
+        )
+        self.style.map(
+            "Secondary.TButton",
+            background=[
+                ("active", self.colors["secondary_hover"]),
+                ("pressed", self.colors["secondary_pressed"]),
+                ("disabled", self.colors["secondary_disabled"]),
+            ],
+            foreground=[("disabled", self.colors["secondary_disabled_text"])],
+        )
+        self.style.configure(
+            "Danger.TButton",
+            font=("Segoe UI", 10, "bold"),
+            padding=(14, 10),
+            background=self.colors["danger"],
+            foreground="white",
+            borderwidth=0,
+            focusthickness=0,
+            focuscolor=self.colors["danger"],
+        )
+        self.style.map(
+            "Danger.TButton",
+            background=[
+                ("active", self.colors["danger_hover"]),
+                ("pressed", self.colors["danger_pressed"]),
+                ("disabled", self.colors["danger_disabled"]),
+            ],
+            foreground=[("disabled", self.colors["danger_disabled_text"])],
+        )
+        self.style.configure(
+            "Treeview",
+            rowheight=32,
+            font=("Segoe UI", 10),
+            background=self.colors["panel"],
+            fieldbackground=self.colors["panel"],
+            foreground=self.colors["text"],
+        )
+        self.style.configure(
+            "Treeview.Heading",
+            font=("Segoe UI", 10, "bold"),
+            background=self.colors["panel2"],
+            foreground=self.colors["text"],
+        )
+        self.style.configure("TCombobox", padding=6)
+
     def _init_db(self):
         try:
             init_database()
@@ -2001,6 +2292,7 @@ class AgroCalcApp:
             raise
 
     def _build_ui(self):
+        self.root.configure(bg=self.colors["bg"])
         self.root.columnconfigure(1, weight=1)
         self.root.rowconfigure(0, weight=1)
 
@@ -2034,6 +2326,8 @@ class AgroCalcApp:
         self._build_calculator()
         self._build_history()
         self._build_agro_modules()
+        self._build_settings()
+        self._apply_responsive_layout(self.root.winfo_width() or self.root.winfo_screenwidth())
 
     def _build_sidebar(self):
         top = tk.Frame(self.sidebar, bg=self.colors["side"])
@@ -2043,7 +2337,7 @@ class AgroCalcApp:
             top,
             text="Оберіть, з чим працювати",
             bg=self.colors["side"],
-            fg="#b8d0df",
+            fg=self.colors["side_hint"],
             font=("Segoe UI", 10),
         ).pack(anchor="w", pady=(6, 0))
 
@@ -2081,8 +2375,8 @@ class AgroCalcApp:
 
         bottom = tk.Frame(self.sidebar, bg=self.colors["side"])
         bottom.pack(side="bottom", fill="x", padx=14, pady=16)
-        self._side_action(bottom, "Культури і добрива", "#1d7f58", lambda: self.show_screen("agro_dirs")).pack(fill="x", pady=4)
-        self._side_action(bottom, "Господарства і поля", self.colors["accent2"], lambda: self.show_agro_section("refs")).pack(fill="x", pady=4)
+        self.settings_button = self._side_action(bottom, "Налаштування", self.colors["accent2"], lambda: self.show_screen("settings"))
+        self.settings_button.pack(fill="x", pady=4)
 
     def _side_action(self, parent, text, bg, command):
         return tk.Button(
@@ -2122,9 +2416,7 @@ class AgroCalcApp:
         tk.Label(card, text=title, bg=self.colors["panel"], fg=self.colors["muted"], font=("Segoe UI", 10, "bold")).pack(anchor="w")
         tk.Label(card, textvariable=value_var, bg=self.colors["panel"], fg=accent, font=("Segoe UI", 24, "bold")).pack(anchor="w", pady=(14, 8))
         tk.Label(card, textvariable=note_var, bg=self.colors["panel"], fg=self.colors["text"], font=("Segoe UI", 10), justify="left", wraplength=220).pack(anchor="w")
-
-    def _dashboard_action(self, parent, text, style, command, row, column):
-        ttk.Button(parent, text=text, style=style, command=command).grid(row=row, column=column, sticky="ew", padx=6, pady=6)
+        return card
 
     def _draw_empty_chart(self, canvas, title):
         width = int(canvas["width"])
@@ -2162,7 +2454,7 @@ class AgroCalcApp:
         canvas.create_line(margin_left, height - margin_bottom, width - margin_right, height - margin_bottom, fill=self.colors["border"], width=2)
         for step in range(1, 5):
             y = margin_top + plot_height * step / 4
-            canvas.create_line(margin_left, y, width - margin_right, y, fill="#edf3f8")
+            canvas.create_line(margin_left, y, width - margin_right, y, fill=self.colors["chart_grid"])
 
         for index, row in enumerate(top_fields):
             value = _safe_float(row.get("area_ha"))
@@ -2183,7 +2475,7 @@ class AgroCalcApp:
             return
 
         metrics = [
-            ("Витрати", sum(_safe_float(row.get("cost_per_ha")) for row in financials) / len(financials), "#d97706"),
+            ("Витрати", sum(_safe_float(row.get("cost_per_ha")) for row in financials) / len(financials), self.colors["accent_warm"]),
             ("Дохід", sum(_safe_float(row.get("revenue_per_ha")) for row in financials) / len(financials), self.colors["accent"]),
             ("Прибуток", sum(_safe_float(row.get("profit_per_ha")) for row in financials) / len(financials), self.colors["accent2"]),
         ]
@@ -2204,7 +2496,7 @@ class AgroCalcApp:
             label_value = max_value * (4 - step) / 4
             y = margin_top + plot_height * step / 4
             canvas.create_text(margin_left - 10, y, text=f"{label_value:.0f}", fill=self.colors["muted"], font=("Segoe UI", 8), anchor="e")
-            canvas.create_line(margin_left, y, width - margin_right, y, fill="#edf3f8")
+            canvas.create_line(margin_left, y, width - margin_right, y, fill=self.colors["chart_grid"])
 
         for index, (label, value, color) in enumerate(metrics):
             x0 = margin_left + gap + index * (bar_width + gap)
@@ -2222,8 +2514,8 @@ class AgroCalcApp:
         items = [
             ("Обприскування", len(history_rows), self.colors["accent2"]),
             ("Норми", len(norm_rows), self.colors["accent"]),
-            ("Прогнози", len(forecasts), "#d97706"),
-            ("Фінанси", len(financials), "#c55a11"),
+            ("Прогнози", len(forecasts), self.colors["accent_warm"]),
+            ("Фінанси", len(financials), self.colors["danger"]),
         ]
         if not any(value for _, value, _ in items):
             self._draw_empty_chart(canvas, "Поки що немає збережених записів")
@@ -2240,7 +2532,7 @@ class AgroCalcApp:
         for index, (label, value, color) in enumerate(items):
             y = top + index * gap
             canvas.create_text(24, y + 10, text=label, fill=self.colors["text"], font=("Segoe UI", 10, "bold"), anchor="w")
-            canvas.create_rectangle(bar_left, y, bar_right, y + 18, fill="#edf3f8", outline="")
+            canvas.create_rectangle(bar_left, y, bar_right, y + 18, fill=self.colors["chart_track"], outline="")
             fill_width = bar_width * value / max_value if max_value else 0
             canvas.create_rectangle(bar_left, y, bar_left + fill_width, y + 18, fill=color, outline="")
             canvas.create_text(bar_right + 8, y + 9, text=str(value), fill=self.colors["muted"], font=("Segoe UI", 10, "bold"), anchor="w")
@@ -2263,7 +2555,7 @@ class AgroCalcApp:
             center_y - radius,
             center_x + radius,
             center_y + radius,
-            outline="#e8eff5",
+            outline=self.colors["chart_ring"],
             width=18,
         )
         if percent > 0:
@@ -2318,7 +2610,7 @@ class AgroCalcApp:
         for row_index, week in enumerate(month_matrix, start=1):
             for column, day in enumerate(week):
                 is_today = day == now.day
-                bg = "#dff1ea" if is_today else self.colors["panel2"]
+                bg = self.colors["calendar_today_bg"] if is_today else self.colors["panel2"]
                 fg = self.colors["accent"] if is_today else self.colors["text"]
                 text = str(day) if day else ""
                 tk.Label(
@@ -2414,15 +2706,19 @@ class AgroCalcApp:
     def _build_dashboard(self):
         self.dashboard = tk.Frame(self.content, bg=self.colors["bg"])
         self.dashboard.grid(row=0, column=0, sticky="nsew")
+        self.dashboard.columnconfigure(0, weight=1)
+        self.dashboard.rowconfigure(0, weight=1)
+        _, self.dashboard_content = _create_scrollable_content(self.dashboard, bg=self.colors["bg"])
         for column in range(4):
-            self.dashboard.columnconfigure(column, weight=1)
+            self.dashboard_content.columnconfigure(column, weight=1)
         for row in range(4):
-            self.dashboard.rowconfigure(row, weight=1)
+            self.dashboard_content.rowconfigure(row, weight=1)
 
-        hero = self._panel(self.dashboard, row=0, column=0, columnspan=4, sticky="ew", pady=(0, 16))
+        hero = self._panel(self.dashboard_content, row=0, column=0, columnspan=4, sticky="ew", pady=(0, 16))
         hero.columnconfigure(0, weight=1)
+        self.dashboard_hero = hero
         tk.Label(hero, text="Огляд господарства", bg=self.colors["panel"], fg=self.colors["text"], font=("Segoe UI", 24, "bold")).grid(row=0, column=0, sticky="w")
-        tk.Label(
+        self.dashboard_hero_note = tk.Label(
             hero,
             text="Тут зібрані ключові показники, графіки й короткі висновки по ваших даних без зайвих великих плиток.",
             bg=self.colors["panel"],
@@ -2430,7 +2726,8 @@ class AgroCalcApp:
             font=("Segoe UI", 11),
             wraplength=1040,
             justify="left",
-        ).grid(row=1, column=0, sticky="w", pady=(8, 0))
+        )
+        self.dashboard_hero_note.grid(row=1, column=0, sticky="w", pady=(8, 0))
         ttk.Button(hero, text="Оновити зріз", style="Secondary.TButton", command=self.refresh_dashboard).grid(row=0, column=1, rowspan=2, sticky="e")
 
         self.dashboard_metric_values = {
@@ -2446,43 +2743,54 @@ class AgroCalcApp:
             "roi": tk.StringVar(value=""),
         }
 
-        self._metric_card(self.dashboard, "Господарства", self.dashboard_metric_values["farms"], self.dashboard_metric_notes["farms"], self.colors["accent"], 1, 0)
-        self._metric_card(self.dashboard, "Поля", self.dashboard_metric_values["fields"], self.dashboard_metric_notes["fields"], self.colors["accent2"], 1, 1)
-        self._metric_card(self.dashboard, "Прогнози", self.dashboard_metric_values["forecast"], self.dashboard_metric_notes["forecast"], "#d97706", 1, 2)
-        self._metric_card(self.dashboard, "Середній ROI", self.dashboard_metric_values["roi"], self.dashboard_metric_notes["roi"], "#c55a11", 1, 3)
+        self.dashboard_metric_cards = [
+            self._metric_card(self.dashboard_content, "Господарства", self.dashboard_metric_values["farms"], self.dashboard_metric_notes["farms"], self.colors["accent"], 1, 0),
+            self._metric_card(self.dashboard_content, "Поля", self.dashboard_metric_values["fields"], self.dashboard_metric_notes["fields"], self.colors["accent2"], 1, 1),
+            self._metric_card(self.dashboard_content, "Прогнози", self.dashboard_metric_values["forecast"], self.dashboard_metric_notes["forecast"], self.colors["accent_warm"], 1, 2),
+            self._metric_card(self.dashboard_content, "Середній ROI", self.dashboard_metric_values["roi"], self.dashboard_metric_notes["roi"], self.colors["danger"], 1, 3),
+        ]
 
-        area_panel = self._panel(self.dashboard, row=2, column=0, columnspan=2, sticky="nsew", pady=(0, 16), padx=(0, 8))
+        area_panel = self._panel(self.dashboard_content, row=2, column=0, columnspan=2, sticky="nsew", pady=(0, 16), padx=(0, 8))
+        self.dashboard_area_panel = area_panel
         tk.Label(area_panel, text="Найбільші поля за площею", bg=self.colors["panel"], fg=self.colors["text"], font=("Segoe UI", 17, "bold")).pack(anchor="w")
         tk.Label(area_panel, text="П'ять полів із найбільшою площею в гектарах.", bg=self.colors["panel"], fg=self.colors["muted"], font=("Segoe UI", 10)).pack(anchor="w", pady=(6, 14))
         self.dashboard_area_canvas = tk.Canvas(area_panel, width=560, height=250, bg=self.colors["panel"], highlightthickness=0)
         self.dashboard_area_canvas.pack(fill="both", expand=True)
 
-        mix_panel = self._panel(self.dashboard, row=2, column=2, columnspan=2, sticky="nsew", pady=(0, 16), padx=(8, 0))
+        mix_panel = self._panel(self.dashboard_content, row=2, column=2, columnspan=2, sticky="nsew", pady=(0, 16), padx=(8, 0))
+        self.dashboard_mix_panel = mix_panel
         self.dashboard_mix_title_var = tk.StringVar(value="Активність по модулях")
         self.dashboard_mix_note_var = tk.StringVar(value="")
         tk.Label(mix_panel, textvariable=self.dashboard_mix_title_var, bg=self.colors["panel"], fg=self.colors["text"], font=("Segoe UI", 17, "bold")).pack(anchor="w")
-        tk.Label(mix_panel, textvariable=self.dashboard_mix_note_var, bg=self.colors["panel"], fg=self.colors["muted"], font=("Segoe UI", 10), wraplength=520, justify="left").pack(anchor="w", pady=(6, 14))
+        self.dashboard_mix_note_label = tk.Label(mix_panel, textvariable=self.dashboard_mix_note_var, bg=self.colors["panel"], fg=self.colors["muted"], font=("Segoe UI", 10), wraplength=520, justify="left")
+        self.dashboard_mix_note_label.pack(anchor="w", pady=(6, 14))
         self.dashboard_mix_canvas = tk.Canvas(mix_panel, width=560, height=250, bg=self.colors["panel"], highlightthickness=0)
         self.dashboard_mix_canvas.pack(fill="both", expand=True)
 
-        status_panel = self._panel(self.dashboard, row=3, column=0, columnspan=2, sticky="nsew", padx=(0, 8))
+        status_panel = self._panel(self.dashboard_content, row=3, column=0, columnspan=2, sticky="nsew", padx=(0, 8))
+        self.dashboard_status_panel = status_panel
         tk.Label(status_panel, text="Що привертає увагу", bg=self.colors["panel"], fg=self.colors["text"], font=("Segoe UI", 17, "bold")).pack(anchor="w")
         self.dashboard_status_var = tk.StringVar(value="Статистика оновиться автоматично після завантаження даних.")
-        tk.Label(status_panel, textvariable=self.dashboard_status_var, bg=self.colors["panel"], fg=self.colors["muted"], font=("Segoe UI", 11), wraplength=540, justify="left").pack(anchor="w", pady=(10, 0))
+        self.dashboard_status_label = tk.Label(status_panel, textvariable=self.dashboard_status_var, bg=self.colors["panel"], fg=self.colors["muted"], font=("Segoe UI", 11), wraplength=540, justify="left")
+        self.dashboard_status_label.pack(anchor="w", pady=(10, 0))
 
-        donut_panel = self._panel(self.dashboard, row=3, column=2, sticky="nsew", padx=8)
+        donut_panel = self._panel(self.dashboard_content, row=3, column=2, sticky="nsew", padx=8)
+        self.dashboard_donut_panel = donut_panel
         donut_panel.columnconfigure(0, weight=1)
         self.dashboard_donut_title_var = tk.StringVar(value="Фінансове покриття прогнозів")
         self.dashboard_donut_note_var = tk.StringVar(value="")
         tk.Label(donut_panel, textvariable=self.dashboard_donut_title_var, bg=self.colors["panel"], fg=self.colors["text"], font=("Segoe UI", 17, "bold")).grid(row=0, column=0, sticky="w")
-        tk.Label(donut_panel, textvariable=self.dashboard_donut_note_var, bg=self.colors["panel"], fg=self.colors["muted"], font=("Segoe UI", 10), wraplength=230, justify="left").grid(row=1, column=0, sticky="w", pady=(6, 12))
+        self.dashboard_donut_note_label = tk.Label(donut_panel, textvariable=self.dashboard_donut_note_var, bg=self.colors["panel"], fg=self.colors["muted"], font=("Segoe UI", 10), wraplength=230, justify="left")
+        self.dashboard_donut_note_label.grid(row=1, column=0, sticky="w", pady=(6, 12))
         self.dashboard_donut_canvas = tk.Canvas(donut_panel, width=250, height=230, bg=self.colors["panel"], highlightthickness=0)
         self.dashboard_donut_canvas.grid(row=2, column=0, sticky="nsew")
 
-        clock_panel = self._panel(self.dashboard, row=3, column=3, sticky="nsew", padx=(8, 0))
+        clock_panel = self._panel(self.dashboard_content, row=3, column=3, sticky="nsew", padx=(8, 0))
+        self.dashboard_clock_panel = clock_panel
         clock_panel.columnconfigure(0, weight=1)
         tk.Label(clock_panel, text="Календар і час", bg=self.colors["panel"], fg=self.colors["text"], font=("Segoe UI", 17, "bold")).grid(row=0, column=0, sticky="w")
-        tk.Label(clock_panel, text="Поточна дата, живий годинник і календар поточного місяця.", bg=self.colors["panel"], fg=self.colors["muted"], font=("Segoe UI", 10), wraplength=240, justify="left").grid(row=1, column=0, sticky="w", pady=(6, 14))
+        self.dashboard_clock_note = tk.Label(clock_panel, text="Поточна дата, живий годинник і календар поточного місяця.", bg=self.colors["panel"], fg=self.colors["muted"], font=("Segoe UI", 10), wraplength=240, justify="left")
+        self.dashboard_clock_note.grid(row=1, column=0, sticky="w", pady=(6, 14))
 
         self.dashboard_time_var = tk.StringVar(value="--:--:--")
         self.dashboard_date_var = tk.StringVar(value="")
@@ -2506,6 +2814,7 @@ class AgroCalcApp:
         self.calculator.rowconfigure(0, weight=1)
 
         left = self._panel(self.calculator, row=0, column=0, sticky="nsew", padx=(0, 10))
+        self.calculator_left_panel = left
         left.columnconfigure(1, weight=1)
         tk.Label(left, text="Розрахунок витрати", bg=self.colors["panel"], fg=self.colors["text"], font=("Segoe UI", 22, "bold")).grid(row=0, column=0, columnspan=2, sticky="w")
         tk.Label(left, text="Послідовно оберіть параметри і отримайте підсумок праворуч.", bg=self.colors["panel"], fg=self.colors["muted"], font=("Segoe UI", 10)).grid(row=1, column=0, columnspan=2, sticky="w", pady=(6, 16))
@@ -2529,6 +2838,7 @@ class AgroCalcApp:
         ttk.Button(buttons, text="Очистити", style="Danger.TButton", command=self.reset_calculator).grid(row=0, column=2, sticky="ew", padx=(6, 0))
 
         right = tk.Frame(self.calculator, bg=self.colors["bg"])
+        self.calculator_right_panel = right
         right.grid(row=0, column=1, sticky="nsew", padx=(10, 0))
         right.columnconfigure(0, weight=1)
         right.rowconfigure(1, weight=1)
@@ -2550,7 +2860,6 @@ class AgroCalcApp:
             wraplength=420,
         )
         self.result_label.pack(anchor="w", pady=(12, 0))
-
     def _build_history(self):
         self.history = tk.Frame(self.content, bg=self.colors["bg"])
         self.history.grid(row=0, column=0, sticky="nsew")
@@ -2600,8 +2909,201 @@ class AgroCalcApp:
             show_sidebar=False,
             show_header=False,
             show_intro=False,
+            colors=self.agro_colors,
         )
         self.agro_view.grid(row=0, column=0, sticky="nsew")
+
+    def _build_settings(self):
+        self.settings = tk.Frame(self.content, bg=self.colors["bg"])
+        self.settings.grid(row=0, column=0, sticky="nsew")
+        self.settings.columnconfigure(0, weight=1)
+
+        hero = self._panel(self.settings, row=0, column=0, sticky="ew", pady=(0, 14))
+        tk.Label(hero, text="Налаштування", bg=self.colors["panel"], fg=self.colors["text"], font=("Segoe UI", 24, "bold")).pack(anchor="w")
+        tk.Label(
+            hero,
+            text="Тут можна швидко перемикати тему інтерфейсу між світлою та темною.",
+            bg=self.colors["panel"],
+            fg=self.colors["muted"],
+            font=("Segoe UI", 11),
+            justify="left",
+            wraplength=760,
+        ).pack(anchor="w", pady=(8, 0))
+
+        body = self._panel(self.settings, row=1, column=0, sticky="nw")
+        body.columnconfigure(0, weight=1)
+        tk.Label(body, text="Тема оформлення", bg=self.colors["panel"], fg=self.colors["text"], font=("Segoe UI", 16, "bold")).grid(row=0, column=0, sticky="w")
+
+        theme_name = "Світла" if self.theme_name == "light" else "Темна"
+        self.theme_status_var = tk.StringVar(value=f"Зараз активна тема: {theme_name}")
+        tk.Label(
+            body,
+            textvariable=self.theme_status_var,
+            bg=self.colors["panel"],
+            fg=self.colors["muted"],
+            font=("Segoe UI", 11),
+        ).grid(row=1, column=0, sticky="w", pady=(8, 18))
+
+        buttons = tk.Frame(body, bg=self.colors["panel"])
+        buttons.grid(row=2, column=0, sticky="w")
+        self.settings_buttons = buttons
+        ttk.Button(buttons, text="Світла тема", style="Secondary.TButton", command=lambda: self.apply_theme("light")).grid(row=0, column=0, padx=(0, 8), pady=(0, 8))
+        ttk.Button(buttons, text="Темна тема", style="Primary.TButton", command=lambda: self.apply_theme("dark")).grid(row=0, column=1, pady=(0, 8))
+
+    def _on_root_configure(self, event):
+        if event.widget is not self.root:
+            return
+        if self._resize_after_id is not None:
+            self.root.after_cancel(self._resize_after_id)
+        self._resize_after_id = self.root.after(80, lambda: self._apply_responsive_layout(self.root.winfo_width()))
+
+    def _apply_responsive_layout(self, width: int):
+        mode = "wide" if width >= 1500 else "compact" if width >= 1220 else "narrow"
+        sidebar_width = 340 if width >= 1500 else 290 if width >= 1220 else 240
+        header_pad_x = 24 if width >= 1220 else 18
+        content_pad_x = 24 if width >= 1220 else 16
+
+        if _widget_exists(getattr(self, "sidebar", None)):
+            self.sidebar.configure(width=sidebar_width)
+        if _widget_exists(getattr(self, "header", None)):
+            self.header.configure(padx=header_pad_x)
+        if _widget_exists(getattr(self, "content", None)):
+            self.content.configure(padx=content_pad_x)
+
+        if _widget_exists(getattr(self, "dashboard", None)):
+            self._apply_dashboard_layout(mode)
+        if _widget_exists(getattr(self, "calculator", None)):
+            self._apply_calculator_layout(mode)
+        if _widget_exists(getattr(self, "settings_buttons", None)):
+            self._apply_settings_layout(mode)
+        if _widget_exists(getattr(self, "agro_view", None)):
+            available_width = max(width - sidebar_width - content_pad_x * 2, 760)
+            self.agro_view.apply_responsive_layout(available_width)
+
+    def _apply_dashboard_layout(self, mode: str):
+        required_widgets = [
+            self.dashboard_content,
+            self.dashboard_hero,
+            self.dashboard_area_panel,
+            self.dashboard_mix_panel,
+            self.dashboard_status_panel,
+            self.dashboard_donut_panel,
+            self.dashboard_clock_panel,
+            self.dashboard_hero_note,
+            self.dashboard_mix_note_label,
+            self.dashboard_status_label,
+            self.dashboard_donut_note_label,
+            self.dashboard_clock_note,
+        ]
+        if not all(_widget_exists(widget) for widget in required_widgets):
+            return
+
+        if mode == "wide":
+            column_weights = [1, 1, 1, 1]
+        elif mode == "compact":
+            column_weights = [1, 1, 0, 0]
+        else:
+            column_weights = [1, 0, 0, 0]
+
+        for index, weight in enumerate(column_weights):
+            self.dashboard_content.columnconfigure(index, weight=weight)
+
+        if mode == "wide":
+            metric_positions = [(1, 0), (1, 1), (1, 2), (1, 3)]
+            self.dashboard_hero.grid_configure(columnspan=4)
+            self.dashboard_area_panel.grid_configure(row=2, column=0, columnspan=2, padx=(0, 8), pady=(0, 16))
+            self.dashboard_mix_panel.grid_configure(row=2, column=2, columnspan=2, padx=(8, 0), pady=(0, 16))
+            self.dashboard_status_panel.grid_configure(row=3, column=0, columnspan=2, padx=(0, 8), pady=0)
+            self.dashboard_donut_panel.grid_configure(row=3, column=2, columnspan=1, padx=8, pady=0)
+            self.dashboard_clock_panel.grid_configure(row=3, column=3, columnspan=1, padx=(8, 0), pady=0)
+            self.dashboard_hero_note.configure(wraplength=1040)
+            self.dashboard_mix_note_label.configure(wraplength=520)
+            self.dashboard_status_label.configure(wraplength=540)
+            self.dashboard_donut_note_label.configure(wraplength=230)
+            self.dashboard_clock_note.configure(wraplength=240)
+        elif mode == "compact":
+            metric_positions = [(1, 0), (1, 1), (2, 0), (2, 1)]
+            self.dashboard_hero.grid_configure(columnspan=2)
+            self.dashboard_area_panel.grid_configure(row=3, column=0, columnspan=2, padx=0, pady=(0, 16))
+            self.dashboard_mix_panel.grid_configure(row=4, column=0, columnspan=2, padx=0, pady=(0, 16))
+            self.dashboard_status_panel.grid_configure(row=5, column=0, columnspan=2, padx=0, pady=(0, 16))
+            self.dashboard_donut_panel.grid_configure(row=6, column=0, columnspan=1, padx=(0, 8), pady=0)
+            self.dashboard_clock_panel.grid_configure(row=6, column=1, columnspan=1, padx=(8, 0), pady=0)
+            self.dashboard_hero_note.configure(wraplength=760)
+            self.dashboard_mix_note_label.configure(wraplength=720)
+            self.dashboard_status_label.configure(wraplength=760)
+            self.dashboard_donut_note_label.configure(wraplength=300)
+            self.dashboard_clock_note.configure(wraplength=300)
+        else:
+            metric_positions = [(1, 0), (2, 0), (3, 0), (4, 0)]
+            self.dashboard_hero.grid_configure(columnspan=1)
+            self.dashboard_area_panel.grid_configure(row=5, column=0, columnspan=1, padx=0, pady=(0, 16))
+            self.dashboard_mix_panel.grid_configure(row=6, column=0, columnspan=1, padx=0, pady=(0, 16))
+            self.dashboard_status_panel.grid_configure(row=7, column=0, columnspan=1, padx=0, pady=(0, 16))
+            self.dashboard_donut_panel.grid_configure(row=8, column=0, columnspan=1, padx=0, pady=(0, 16))
+            self.dashboard_clock_panel.grid_configure(row=9, column=0, columnspan=1, padx=0, pady=0)
+            self.dashboard_hero_note.configure(wraplength=520)
+            self.dashboard_mix_note_label.configure(wraplength=500)
+            self.dashboard_status_label.configure(wraplength=520)
+            self.dashboard_donut_note_label.configure(wraplength=420)
+            self.dashboard_clock_note.configure(wraplength=420)
+
+        if mode == "wide":
+            metric_padx = [(0, 8), 8, 8, (8, 0)]
+        elif mode == "compact":
+            metric_padx = [(0, 8), (8, 0), (0, 8), (8, 0)]
+        else:
+            metric_padx = [0, 0, 0, 0]
+
+        for card, (row, column), padx in zip(self.dashboard_metric_cards, metric_positions, metric_padx):
+            card.grid_configure(row=row, column=column, columnspan=1, padx=padx)
+
+    def _apply_calculator_layout(self, mode: str):
+        required_widgets = [
+            self.calculator,
+            self.calculator_left_panel,
+            self.calculator_right_panel,
+            self.result_label,
+        ]
+        if not all(_widget_exists(widget) for widget in required_widgets):
+            return
+
+        if mode == "narrow":
+            self.calculator.columnconfigure(0, weight=1)
+            self.calculator.columnconfigure(1, weight=0)
+            self.calculator_left_panel.grid_configure(row=0, column=0, padx=0, pady=(0, 12))
+            self.calculator_right_panel.grid_configure(row=1, column=0, padx=0, pady=0)
+            self.result_label.configure(wraplength=520)
+        else:
+            self.calculator.columnconfigure(0, weight=3)
+            self.calculator.columnconfigure(1, weight=2)
+            self.calculator_left_panel.grid_configure(row=0, column=0, padx=(0, 10), pady=0)
+            self.calculator_right_panel.grid_configure(row=0, column=1, padx=(10, 0), pady=0)
+            self.result_label.configure(wraplength=420 if mode == "wide" else 520)
+
+    def _apply_settings_layout(self, mode: str):
+        if not _widget_exists(getattr(self, "settings_buttons", None)):
+            return
+        if mode == "narrow":
+            self.settings_buttons.grid_configure(sticky="ew")
+        else:
+            self.settings_buttons.grid_configure(sticky="w")
+
+    def apply_theme(self, theme_name: str):
+        if theme_name not in THEME_PRESETS:
+            return
+        if theme_name == self.theme_name:
+            return
+
+        active_screen = getattr(self, "current_screen", "dashboard")
+        self._load_theme_palette(theme_name)
+        self._configure_styles()
+        for child in self.root.winfo_children():
+            child.destroy()
+        self._build_ui()
+        self.refresh_reference_data()
+        self._apply_responsive_layout(self.root.winfo_width() or 1600)
+        self.show_screen(active_screen)
 
     def _entry(self, parent, row, text, default=""):
         tk.Label(parent, text=text, bg=self.colors["panel"], fg=self.colors["text"], font=("Segoe UI", 11, "bold")).grid(row=row, column=0, sticky="w", pady=6, padx=(0, 12))
@@ -2624,6 +3126,7 @@ class AgroCalcApp:
         self.var_nozzle.trace_add("write", self.update_nozzle_params)
         self.var_pressure.trace_add("write", self.update_water_flow)
         self.var_speed.trace_add("write", self.update_water_flow)
+        self.root.bind("<Configure>", self._on_root_configure)
 
     def refresh_reference_data(self):
         self.field_data = отримати_агро_поля()
@@ -2747,8 +3250,10 @@ class AgroCalcApp:
         self.show_screen(reverse_map[section_name])
 
     def show_screen(self, name):
-        for frame in (self.dashboard, self.calculator, self.history, self.agro):
-            frame.grid_remove()
+        self.current_screen = name
+        for frame in (self.dashboard, self.calculator, self.history, self.agro, self.settings):
+            if _widget_exists(frame):
+                frame.grid_remove()
         if name in self.agro_screen_map:
             self.agro.grid()
             self.agro_view.refresh_all()
@@ -2758,10 +3263,17 @@ class AgroCalcApp:
                 "dashboard": self.dashboard,
                 "calculator": self.calculator,
                 "history": self.history,
+                "settings": self.settings,
             }[name].grid()
 
         for key, button in self.nav_buttons.items():
             button.configure(bg=self.colors["side_active"] if key == name else self.colors["side"])
+        if hasattr(self, "settings_button"):
+            is_settings = name == "settings"
+            self.settings_button.configure(
+                bg=self.colors["side_active"] if is_settings else self.colors["accent2"],
+                activebackground=self.colors["side_active"] if is_settings else self.colors["accent2"],
+            )
         if name == "dashboard":
             self.refresh_dashboard()
         if name == "history":
