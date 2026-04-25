@@ -2,20 +2,70 @@ import os
 from typing import Any
 
 import mysql.connector
+from mysql.connector import IntegrityError, pooling
 
-DB_CONFIG = {
-    "host": os.getenv("AGRO_DB_HOST", "localhost"),
-    "user": os.getenv("AGRO_DB_USER", "root"),
-    "password": os.getenv("AGRO_DB_PASSWORD", "1111"),
-    "database": os.getenv("AGRO_DB_NAME", "agro_calc"),
-}
+from security import hash_password, normalize_username, verify_password
+
+
+_POOL = None
+_POOL_KEY = None
+_POOL_NAME = "agrocalc_pool"
+_POOL_SIZE = int(os.getenv("AGRO_DB_POOL_SIZE", "6"))
+
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def load_db_config() -> dict[str, Any]:
+    config: dict[str, Any] = {
+        "host": os.getenv("AGRO_DB_HOST", "localhost"),
+        "port": int(os.getenv("AGRO_DB_PORT", "3306")),
+        "user": os.getenv("AGRO_DB_USER", "root"),
+        "password": os.getenv("AGRO_DB_PASSWORD", "1111"),
+        "database": os.getenv("AGRO_DB_NAME", "agro_calc"),
+    }
+
+    ssl_ca = os.getenv("AGRO_DB_SSL_CA")
+    if ssl_ca:
+        config["ssl_ca"] = ssl_ca
+        config["ssl_verify_cert"] = _env_flag("AGRO_DB_SSL_VERIFY_CERT", True)
+        config["ssl_verify_identity"] = _env_flag("AGRO_DB_SSL_VERIFY_IDENTITY", True)
+    elif _env_flag("AGRO_DB_SSL_DISABLED", False):
+        config["ssl_disabled"] = True
+
+    return config
 
 
 def get_connection(with_database: bool = True):
-    config = DB_CONFIG.copy()
+    config = load_db_config()
     if not with_database:
         config.pop("database", None)
-    return mysql.connector.connect(**config)
+        return mysql.connector.connect(**config)
+    return _get_pooled_connection(config)
+
+
+def _pool_config_key(config: dict[str, Any]) -> tuple[Any, ...]:
+    return tuple(sorted(config.items()))
+
+
+def _get_pooled_connection(config: dict[str, Any]):
+    global _POOL, _POOL_KEY
+
+    pool_key = _pool_config_key(config)
+    if _POOL is None or _POOL_KEY != pool_key:
+        _POOL = pooling.MySQLConnectionPool(
+            pool_name=_POOL_NAME,
+            pool_size=max(1, _POOL_SIZE),
+            pool_reset_session=True,
+            **config,
+        )
+        _POOL_KEY = pool_key
+
+    return _POOL.get_connection()
 
 
 підключитись = get_connection
@@ -86,7 +136,7 @@ def _ensure_column(conn, table_name: str, column_name: str, definition: str):
 # ---------------------------------------------------------------------------
 
 def init_database():
-    db_name = DB_CONFIG["database"]
+    db_name = load_db_config()["database"]
 
     conn = get_connection(with_database=False)
     cursor = conn.cursor()
@@ -249,10 +299,108 @@ def init_database():
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
             """
         )
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                user_id INT AUTO_INCREMENT PRIMARY KEY,
+                username VARCHAR(191) NOT NULL UNIQUE,
+                full_name VARCHAR(255) NULL,
+                password_salt VARCHAR(255) NOT NULL,
+                password_hash VARCHAR(255) NOT NULL,
+                is_active TINYINT(1) NOT NULL DEFAULT 1,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                last_login_at TIMESTAMP NULL DEFAULT NULL
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+            """
+        )
         conn.commit()
     finally:
         cursor.close()
         conn.close()
+
+    ensure_bootstrap_admin()
+
+
+def get_user_by_username(username: str):
+    normalized_username = normalize_username(username)
+    rows = _execute(
+        """
+        SELECT
+            user_id,
+            username,
+            full_name,
+            password_salt,
+            password_hash,
+            is_active,
+            created_at,
+            updated_at,
+            last_login_at
+        FROM users
+        WHERE username = %s
+        LIMIT 1
+        """,
+        (normalized_username,),
+        fetch=True,
+        dictionary=True,
+    )
+    return rows[0] if rows else None
+
+
+def count_users() -> int:
+    rows = _execute(
+        "SELECT COUNT(*) AS total FROM users",
+        fetch=True,
+        dictionary=True,
+    )
+    return int(rows[0]["total"]) if rows else 0
+
+
+def create_user(username: str, password: str, full_name: str | None = None, is_active: bool = True):
+    normalized_username = normalize_username(username)
+    if not normalized_username:
+        raise ValueError("Логін не може бути порожнім.")
+
+    salt_b64, password_hash_b64 = hash_password(password)
+    cleaned_full_name = (full_name or "").strip() or None
+    return _execute(
+        """
+        INSERT INTO users (username, full_name, password_salt, password_hash, is_active)
+        VALUES (%s, %s, %s, %s, %s)
+        """,
+        (normalized_username, cleaned_full_name, salt_b64, password_hash_b64, 1 if is_active else 0),
+    )
+
+
+def ensure_bootstrap_admin():
+    username = normalize_username(os.getenv("AGRO_ADMIN_USERNAME", ""))
+    password = os.getenv("AGRO_ADMIN_PASSWORD", "")
+    full_name = os.getenv("AGRO_ADMIN_FULL_NAME", "Administrator")
+
+    if count_users() > 0 or not username or not password:
+        return None
+
+    try:
+        return create_user(username, password, full_name=full_name, is_active=True)
+    except IntegrityError:
+        return None
+
+
+def authenticate_user(username: str, password: str):
+    user = get_user_by_username(username)
+    if not user or not bool(user.get("is_active")):
+        return None
+    if not verify_password(password, user["password_salt"], user["password_hash"]):
+        return None
+
+    _execute(
+        "UPDATE users SET last_login_at = CURRENT_TIMESTAMP WHERE user_id = %s",
+        (user["user_id"],),
+    )
+    user["last_login_at"] = None
+    user.pop("password_salt", None)
+    user.pop("password_hash", None)
+    return user
 
 
 # ---------------------------------------------------------------------------

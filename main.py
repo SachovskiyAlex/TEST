@@ -4,8 +4,11 @@ import calendar
 import ctypes
 import math
 import os
+import re
 import tkinter as tk
+import webbrowser
 from datetime import datetime
+from html import unescape
 from tkinter import messagebox, ttk
 
 import requests
@@ -15,8 +18,21 @@ try:
 except ImportError:
     TkinterMapView = None
 
+try:
+    import mapbox_vector_tile
+except ImportError:
+    mapbox_vector_tile = None
+
+from config_loader import load_runtime_config
+
+load_runtime_config()
+
 from database import (
+    authenticate_user,
+    count_users,
+    create_user,
     init_database,
+    load_db_config,
     додати_господарство,
     додати_поле,
     додати_препарат,
@@ -49,6 +65,7 @@ from database import (
     зберегти_прогноз,
     зберегти_фінансовий_розрахунок,
 )
+from security import validate_password
 
 
 def показати_екранну_клавіатуру(event=None):
@@ -140,6 +157,112 @@ def _geocode_location(query: str) -> tuple[float, float] | None:
         payload = response.json()
         if payload:
             return float(payload[0]["lat"]), float(payload[0]["lon"])
+
+    return None
+
+
+def _lookup_cadastral_location(query: str) -> dict[str, str | float] | None:
+    url = "https://kadastrova-karta.com/search"
+    headers = {
+        "User-Agent": "AgroCalcCadastre/1.0 (desktop cadastral lookup)",
+        "Accept-Language": "uk,en;q=0.9",
+    }
+    response = requests.get(
+        url,
+        params={"q": query},
+        headers=headers,
+        timeout=12,
+    )
+    response.raise_for_status()
+
+    payload = response.text
+    coordinates_match = re.search(r'data-lat="([^"]+)"\s+data-lng="([^"]+)"', payload)
+    if not coordinates_match:
+        return None
+
+    cadastral_match = re.search(r'<div class="mb-1 font-bold">([^<]+)</div>', payload)
+    address_match = re.search(r'<span class="font-bold">[^<]*</span>\s*([^<]+)', payload)
+
+    cadastral_number = unescape(cadastral_match.group(1).strip()) if cadastral_match else query
+    address = unescape(address_match.group(1).strip()) if address_match else "Адреса відсутня"
+
+    return {
+        "cadastral_number": cadastral_number,
+        "address": address,
+        "latitude": float(coordinates_match.group(1)),
+        "longitude": float(coordinates_match.group(2)),
+    }
+
+
+def _latlon_to_tile_xy(latitude: float, longitude: float, zoom: int) -> tuple[int, int]:
+    zoom_factor = 2 ** zoom
+    x_tile = int((longitude + 180.0) / 360.0 * zoom_factor)
+    latitude_radians = math.radians(latitude)
+    y_tile = int((1.0 - math.asinh(math.tan(latitude_radians)) / math.pi) / 2.0 * zoom_factor)
+    return x_tile, y_tile
+
+
+def _vector_tile_point_to_lonlat(tile_x: int, tile_y: int, zoom: int, point_x: float, point_y: float, extent: int = 4096):
+    zoom_factor = 2 ** zoom
+    lon = ((tile_x + point_x / extent) / zoom_factor) * 360.0 - 180.0
+    mercator_y = (tile_y + point_y / extent) / zoom_factor
+    lat = math.degrees(math.atan(math.sinh(math.pi * (1 - 2 * mercator_y))))
+    return lon, lat
+
+
+def _lookup_cadastral_polygon(
+    cadastral_number: str,
+    latitude: float,
+    longitude: float,
+    zoom: int = 16,
+) -> list[tuple[float, float]] | None:
+    if mapbox_vector_tile is None:
+        return None
+
+    tile_x, tile_y = _latlon_to_tile_xy(latitude, longitude, zoom)
+    url = f"https://kadastrova-karta.com/tiles/maps/kadastr/land_polygons/{zoom}/{tile_x}/{tile_y}.pbf"
+    response = requests.get(
+        url,
+        timeout=15,
+        headers={
+            "User-Agent": "AgroCalcCadastre/1.0 (desktop cadastral polygon lookup)",
+            "Accept-Language": "uk,en;q=0.9",
+        },
+    )
+    response.raise_for_status()
+
+    decoded = mapbox_vector_tile.decode(
+        response.content,
+        default_options={
+            "geojson": False,
+            "y_coord_down": True,
+        },
+    )
+    layer = decoded.get("land_polygons", {})
+    for feature in layer.get("features", []):
+        properties = feature.get("properties", {})
+        if properties.get("cadnum") != cadastral_number:
+            continue
+
+        geometry = feature.get("geometry", {})
+        geometry_type = geometry.get("type")
+        coordinates = geometry.get("coordinates") or []
+        if geometry_type == "Polygon":
+            rings = coordinates
+        elif geometry_type == "MultiPolygon":
+            rings = coordinates[0] if coordinates else []
+        else:
+            return None
+
+        if not rings:
+            return None
+
+        outer_ring = rings[0]
+        polygon_points: list[tuple[float, float]] = []
+        for point_x, point_y in outer_ring:
+            lon, lat = _vector_tile_point_to_lonlat(tile_x, tile_y, zoom, point_x, point_y)
+            polygon_points.append((lat, lon))
+        return polygon_points
 
     return None
 
@@ -387,6 +510,253 @@ def _theme_colors(theme_name: str, section: str) -> dict[str, str]:
     return dict(THEME_PRESETS[theme_key][section])
 
 
+class CredentialsDialog(tk.Toplevel):
+    def __init__(
+        self,
+        parent,
+        *,
+        colors: dict[str, str],
+        title: str,
+        subtitle: str,
+        submit_text: str,
+        include_full_name: bool = False,
+        include_confirm_password: bool = False,
+    ):
+        super().__init__(parent)
+        self.result = None
+        self.colors = colors
+        self.include_full_name = include_full_name
+        self.include_confirm_password = include_confirm_password
+
+        self.title(title)
+        self.resizable(False, False)
+        self.configure(bg="#0f1e2a")
+        self.protocol("WM_DELETE_WINDOW", self._cancel)
+        self.transient(parent)
+
+        dialog_width = 980
+        dialog_height = 500 if not include_full_name else 540
+        self.geometry(f"{dialog_width}x{dialog_height}")
+
+        shell = tk.Frame(
+            self,
+            bg="#f6f8fb",
+            bd=0,
+            relief="flat",
+            highlightthickness=0,
+        )
+        shell.pack(fill="both", expand=True, padx=22, pady=22)
+        shell.columnconfigure(0, weight=1, minsize=380)
+        shell.columnconfigure(1, weight=1, minsize=420)
+        shell.rowconfigure(0, weight=1)
+
+        hero = tk.Frame(shell, bg="#123043", padx=34, pady=34)
+        hero.grid(row=0, column=0, sticky="nsew")
+        hero.grid_propagate(False)
+        hero.columnconfigure(0, weight=1)
+        hero.rowconfigure(4, weight=1)
+
+        hero_canvas = tk.Canvas(hero, bg="#123043", highlightthickness=0, bd=0)
+        hero_canvas.place(relx=0, rely=0, relwidth=1, relheight=1)
+        hero_canvas.create_oval(180, -40, 470, 220, fill="#1d4f6b", outline="")
+        hero_canvas.create_oval(-120, 280, 180, 560, fill="#0d2433", outline="")
+        hero_canvas.create_oval(150, 330, 420, 600, fill="#1f6b55", outline="")
+
+        badge = tk.Label(
+            hero,
+            text="AGROCALC",
+            bg="#1f6b55",
+            fg="white",
+            font=("Segoe UI", 9, "bold"),
+            padx=12,
+            pady=6,
+        )
+        badge.grid(row=0, column=0, sticky="w")
+
+        hero_title = "Вхід до\nAgroCalc"
+        if include_full_name:
+            hero_title = "Перший\nадміністратор"
+        tk.Label(
+            hero,
+            text=hero_title,
+            bg="#123043",
+            fg="white",
+            font=("Segoe UI", 29, "bold"),
+            justify="left",
+        ).grid(row=1, column=0, sticky="w", pady=(18, 12))
+
+        hero_subtitle = (
+            "Увійдіть у свій обліковий запис, щоб працювати\n"
+            "зі спільною онлайн-базою AgroCalc."
+        )
+        if include_full_name:
+            hero_subtitle = (
+                "Створіть перший обліковий запис адміністратора,\n"
+                "щоб відкрити доступ до системи."
+            )
+        tk.Label(
+            hero,
+            text=hero_subtitle,
+            bg="#123043",
+            fg="#bfd4e1",
+            font=("Segoe UI", 11),
+            justify="left",
+        ).grid(row=2, column=0, sticky="w")
+
+        info = tk.Frame(hero, bg="#123043")
+        info.grid(row=3, column=0, sticky="ew", pady=(28, 0))
+        info.columnconfigure(0, weight=1)
+        info_lines = [
+            "Один вхід для всієї вашої онлайн-бази.",
+            "Спільні дані для роботи з будь-якого пристрою.",
+            "Швидкий доступ до полів, розрахунків і довідників.",
+        ]
+        if include_full_name:
+            info_lines = [
+                "Перший адміністратор відкриває доступ до системи.",
+                "Після створення можна відразу увійти в AgroCalc.",
+                "Усі дані зберігатимуться в єдиній онлайн-базі.",
+            ]
+        for idx, line in enumerate(info_lines):
+            tk.Label(
+                info,
+                text=f"• {line}",
+                bg="#123043",
+                fg="white",
+                font=("Segoe UI", 10),
+                justify="left",
+                anchor="w",
+            ).grid(row=idx, column=0, sticky="w", pady=(0, 10))
+
+        form_card = tk.Frame(shell, bg="#f6f8fb", padx=42, pady=36)
+        form_card.grid(row=0, column=1, sticky="nsew")
+        form_card.columnconfigure(0, weight=1)
+
+        tk.Label(
+            form_card,
+            text=title,
+            bg="#f6f8fb",
+            fg=self.colors["text"],
+            font=("Segoe UI", 23, "bold"),
+            justify="left",
+        ).grid(row=0, column=0, sticky="w")
+        tk.Label(
+            form_card,
+            text=subtitle,
+            bg="#f6f8fb",
+            fg=self.colors["muted"],
+            font=("Segoe UI", 10),
+            justify="left",
+            wraplength=360,
+        ).grid(row=1, column=0, sticky="w", pady=(10, 24))
+
+        row = 2
+        self.entry_full_name = None
+        if include_full_name:
+            tk.Label(form_card, text="Ім'я", bg="#f6f8fb", fg=self.colors["text"], font=("Segoe UI", 10, "bold")).grid(row=row, column=0, sticky="w")
+            self.entry_full_name = ttk.Entry(form_card, width=34)
+            self.entry_full_name.grid(row=row + 1, column=0, sticky="ew", pady=(8, 14), ipady=6)
+            row += 1
+
+        row += 1
+        tk.Label(form_card, text="Логін", bg="#f6f8fb", fg=self.colors["text"], font=("Segoe UI", 10, "bold")).grid(row=row, column=0, sticky="w")
+        self.entry_username = ttk.Entry(form_card, width=34)
+        self.entry_username.grid(row=row + 1, column=0, sticky="ew", pady=(8, 14), ipady=6)
+        row += 2
+
+        tk.Label(form_card, text="Пароль", bg="#f6f8fb", fg=self.colors["text"], font=("Segoe UI", 10, "bold")).grid(row=row, column=0, sticky="w")
+        self.entry_password = ttk.Entry(form_card, width=34, show="*")
+        self.entry_password.grid(row=row + 1, column=0, sticky="ew", pady=(8, 14), ipady=6)
+        row += 2
+
+        self.entry_password_confirm = None
+        if include_confirm_password:
+            tk.Label(form_card, text="Повторіть пароль", bg="#f6f8fb", fg=self.colors["text"], font=("Segoe UI", 10, "bold")).grid(row=row, column=0, sticky="w")
+            self.entry_password_confirm = ttk.Entry(form_card, width=34, show="*")
+            self.entry_password_confirm.grid(row=row + 1, column=0, sticky="ew", pady=(8, 14), ipady=6)
+            row += 2
+
+        note_text = "Увійдіть під своїм обліковим записом, щоб працювати з онлайн-даними."
+        if include_full_name:
+            note_text = "Після створення адміністратора ви одразу зможете увійти в систему."
+        tk.Label(
+            form_card,
+            text=note_text,
+            bg="#f6f8fb",
+            fg=self.colors["muted"],
+            font=("Segoe UI", 9),
+            justify="left",
+            wraplength=360,
+        ).grid(row=row, column=0, sticky="w", pady=(2, 18))
+        row += 1
+
+        buttons = tk.Frame(form_card, bg="#f6f8fb")
+        buttons.grid(row=row, column=0, sticky="ew")
+        buttons.columnconfigure(0, weight=1)
+        buttons.columnconfigure(1, weight=1)
+        ttk.Button(buttons, text=submit_text, style="Primary.TButton", command=self._submit).grid(row=0, column=0, sticky="ew", padx=(0, 6))
+        ttk.Button(buttons, text="Скасувати", style="Secondary.TButton", command=self._cancel).grid(row=0, column=1, sticky="ew", padx=(6, 0))
+
+        for widget in (self.entry_full_name, self.entry_username, self.entry_password, self.entry_password_confirm):
+            if widget is not None:
+                widget.bind("<Return>", self._submit)
+
+        self.update_idletasks()
+        width = max(dialog_width, self.winfo_reqwidth())
+        height = max(dialog_height, self.winfo_reqheight())
+        screen_width = self.winfo_screenwidth()
+        screen_height = self.winfo_screenheight()
+        pos_x = max((screen_width - width) // 2, 0)
+        pos_y = max((screen_height - height) // 2, 0)
+        self.geometry(f"{width}x{height}+{pos_x}+{pos_y}")
+        self.lift()
+        self.attributes("-topmost", True)
+        self.after(200, lambda: self.attributes("-topmost", False))
+        self.grab_set()
+
+        if self.entry_full_name is not None:
+            self.entry_full_name.focus_set()
+        else:
+            self.entry_username.focus_set()
+
+    def _submit(self, event=None):
+        username = self.entry_username.get().strip()
+        password = self.entry_password.get()
+        full_name = self.entry_full_name.get().strip() if self.entry_full_name is not None else ""
+
+        if not username:
+            messagebox.showwarning("Увага", "Вкажіть логін.", parent=self)
+            return
+        if not password:
+            messagebox.showwarning("Увага", "Вкажіть пароль.", parent=self)
+            return
+        if self.entry_password_confirm is not None:
+            password_confirm = self.entry_password_confirm.get()
+            if password != password_confirm:
+                messagebox.showwarning("Увага", "Паролі не співпадають.", parent=self)
+                return
+            try:
+                validate_password(password)
+            except ValueError as exc:
+                messagebox.showwarning("Увага", str(exc), parent=self)
+                return
+
+        self.result = {
+            "username": username,
+            "password": password,
+            "full_name": full_name,
+        }
+        self.destroy()
+
+    def _cancel(self):
+        self.result = None
+        self.destroy()
+
+    def show(self):
+        self.wait_window()
+        return self.result
+
+
 class AgroModulesView(tk.Frame):
     def __init__(
         self,
@@ -416,6 +786,12 @@ class AgroModulesView(tk.Frame):
         self.measure_markers: list[object] = []
         self.measure_path = None
         self.measure_polygon = None
+        self.cadastral_marker = None
+        self.cadastral_points: list[tuple[float, float]] = []
+        self.cadastral_outline_markers: list[object] = []
+        self.cadastral_path = None
+        self.cadastral_polygon = None
+        self.active_area_points: list[tuple[float, float]] = []
         self.measure_area_var = tk.StringVar(value="Площа: 0.00 га")
         self.measure_perimeter_var = tk.StringVar(value="Периметр: 0 м")
         self.measure_points_var = tk.StringVar(value="Точки: 0")
@@ -423,6 +799,8 @@ class AgroModulesView(tk.Frame):
             value="Лівою кнопкою миші додайте точки контуру поля на карті."
         )
         self.geocode_cache: dict[str, tuple[float, float]] = {}
+        self.cadastral_cache: dict[str, dict[str, str | float]] = {}
+        self.cadastral_polygon_cache: dict[str, list[tuple[float, float]]] = {}
 
         self.style = ttk.Style(self)
         try:
@@ -605,6 +983,14 @@ class AgroModulesView(tk.Frame):
         self._build_norms_tab()
         self._build_forecast_tab()
         self._build_finance_tab()
+        self._section_frames = {
+            "refs": self.tab_refs,
+            "field_area": self.tab_field_area,
+            "dirs": self.tab_dirs,
+            "norms": self.tab_norms,
+            "forecast": self.tab_forecast,
+            "finance": self.tab_finance,
+        }
         self.show_section("refs")
 
     def _build_sidebar(self, parent):
@@ -733,15 +1119,13 @@ class AgroModulesView(tk.Frame):
         )
 
     def show_section(self, name: str):
-        sections = {
-            "refs": self.tab_refs,
-            "field_area": self.tab_field_area,
-            "dirs": self.tab_dirs,
-            "norms": self.tab_norms,
-            "forecast": self.tab_forecast,
-            "finance": self.tab_finance,
-        }
-        sections[name].tkraise()
+        for frame in self._section_frames.values():
+            if _widget_exists(frame):
+                frame.grid_remove()
+
+        active_frame = self._section_frames[name]
+        active_frame.grid(row=0, column=0, sticky="nsew")
+        active_frame.tkraise()
         for key, button in self.section_buttons.items():
             button.configure(bg=self.colors["sidebar_active"] if key == name else self.colors["sidebar"])
 
@@ -858,7 +1242,7 @@ class AgroModulesView(tk.Frame):
         self._add_card_header(field_box, "Додати поле", "Оберіть господарство, введіть дані поля та вкажіть бонітет.")
         field_box.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
         field_box.columnconfigure(1, weight=1)
-        field_box.rowconfigure(8, weight=1)
+        field_box.rowconfigure(10, weight=1)
         ttk.Label(field_box, text="Господарство", style="Hint.TLabel").grid(row=2, column=0, sticky="w", pady=4, padx=(0, 10))
         self.combo_field_farm = ttk.Combobox(field_box, state="readonly")
         self.combo_field_farm.grid(row=2, column=1, sticky="ew", pady=4)
@@ -866,6 +1250,22 @@ class AgroModulesView(tk.Frame):
         self.entry_field_cadastral = self._create_labeled_entry(field_box, 4, "Кадастровий номер")
         self.entry_field_area = self._create_labeled_entry(field_box, 5, "Площа, га")
         self.entry_field_bonitet = self._create_labeled_entry(field_box, 6, "Бонітет", default="100")
+        field_actions = ttk.Frame(field_box, style="Panel.TFrame")
+        field_actions.grid(row=8, column=0, columnspan=2, sticky="ew", pady=(12, 0))
+        field_actions.columnconfigure(0, weight=1)
+        field_actions.columnconfigure(1, weight=1)
+        ttk.Button(
+            field_actions,
+            text="Знайти на кадастровій карті",
+            style="Modern.TButton",
+            command=self.show_field_form_cadastral_on_map,
+        ).grid(row=0, column=0, sticky="ew", padx=(0, 6))
+        ttk.Button(
+            field_actions,
+            text="Відкрити публічну кадастрову карту",
+            style="Modern.TButton",
+            command=self.open_public_cadastral_map,
+        ).grid(row=0, column=1, sticky="ew", padx=(6, 0))
         ttk.Button(field_box, text="Додати поле", style="Modern.TButton", command=self.add_field).grid(
             row=9, column=0, columnspan=2, sticky="ew", pady=(12, 0)
         )
@@ -896,7 +1296,7 @@ class AgroModulesView(tk.Frame):
         )
 
         field_tree_box = self._create_card(bottom)
-        self._add_card_header(field_tree_box, "Список полів")
+        self._add_card_header(field_tree_box, "Список полів", "Подвійний клік по полю відкриває вкладку карти та показує місце розташування.")
         field_tree_box.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
         field_tree_box.rowconfigure(1, weight=1)
         field_tree_box.columnconfigure(0, weight=1)
@@ -913,8 +1313,20 @@ class AgroModulesView(tk.Frame):
             ],
         )
         frame.grid(row=1, column=0, sticky="nsew")
-        ttk.Button(field_tree_box, text="Видалити вибране поле",style="Danger.TButton", command=self.delete_selected_field).grid(
-            row=2, column=0, sticky="ew", pady=(8, 0)
+        self.fields_tree.bind("<Double-1>", self.open_selected_field_from_list)
+        self.fields_tree.bind("<Return>", self.open_selected_field_from_list)
+        field_tree_actions = ttk.Frame(field_tree_box, style="Panel.TFrame")
+        field_tree_actions.grid(row=2, column=0, sticky="ew", pady=(8, 0))
+        field_tree_actions.columnconfigure(0, weight=1)
+        field_tree_actions.columnconfigure(1, weight=1)
+        ttk.Button(
+            field_tree_actions,
+            text="Показати вибране поле на карті",
+            style="Modern.TButton",
+            command=self.show_selected_field_on_cadastral_map,
+        ).grid(row=0, column=0, sticky="ew", padx=(0, 6))
+        ttk.Button(field_tree_actions, text="Видалити вибране поле",style="Danger.TButton", command=self.delete_selected_field).grid(
+            row=0, column=1, sticky="ew", padx=(6, 0)
         )
 
     def _build_field_area_tab(self):
@@ -959,24 +1371,42 @@ class AgroModulesView(tk.Frame):
             row=0, column=1, sticky="ew", padx=(6, 0)
         )
 
-        self.entry_map_lat = self._create_labeled_entry(controls, 4, "Широта", default="49.0000")
-        self.entry_map_lon = self._create_labeled_entry(controls, 5, "Довгота", default="31.0000")
-        self.entry_map_zoom = self._create_labeled_entry(controls, 6, "Масштаб", default="15")
+        self.entry_cadastral_search = self._create_labeled_entry(controls, 4, "Кадастровий номер")
+        cadastral_actions = ttk.Frame(controls, style="Panel.TFrame")
+        cadastral_actions.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(2, 10))
+        cadastral_actions.columnconfigure(0, weight=1)
+        cadastral_actions.columnconfigure(1, weight=1)
+        ttk.Button(
+            cadastral_actions,
+            text="Знайти ділянку",
+            style="Modern.TButton",
+            command=self.search_cadastral_number_on_map,
+        ).grid(row=0, column=0, sticky="ew", padx=(0, 6))
+        ttk.Button(
+            cadastral_actions,
+            text="Відкрити кадастрову карту",
+            style="Modern.TButton",
+            command=self.open_public_cadastral_map,
+        ).grid(row=0, column=1, sticky="ew", padx=(6, 0))
+
+        self.entry_map_lat = self._create_labeled_entry(controls, 6, "Широта", default="49.0000")
+        self.entry_map_lon = self._create_labeled_entry(controls, 7, "Довгота", default="31.0000")
+        self.entry_map_zoom = self._create_labeled_entry(controls, 8, "Масштаб", default="15")
         ttk.Button(
             controls,
             text="Перейти до координат",
             style="Modern.TButton",
             command=self.go_to_field_area_coordinates,
-        ).grid(row=7, column=0, columnspan=2, sticky="ew", pady=(10, 12))
+        ).grid(row=9, column=0, columnspan=2, sticky="ew", pady=(10, 12))
 
-        ttk.Label(controls, text="Шар карти", style="Hint.TLabel").grid(row=8, column=0, sticky="w", pady=4, padx=(0, 10))
+        ttk.Label(controls, text="Шар карти", style="Hint.TLabel").grid(row=10, column=0, sticky="w", pady=4, padx=(0, 10))
         self.combo_map_style = ttk.Combobox(controls, state="readonly", values=("Карта", "Супутник"))
-        self.combo_map_style.grid(row=8, column=1, sticky="ew", pady=4)
+        self.combo_map_style.grid(row=10, column=1, sticky="ew", pady=4)
         self.combo_map_style.set("Карта")
         self.combo_map_style.bind("<<ComboboxSelected>>", self.change_field_area_map_style)
 
         summary = self._create_card(controls, bg=self.colors["panel_alt"])
-        summary.grid(row=9, column=0, columnspan=2, sticky="ew", pady=(14, 10))
+        summary.grid(row=11, column=0, columnspan=2, sticky="ew", pady=(14, 10))
         summary.columnconfigure(0, weight=1)
         self._add_card_header(summary, "Результат", bg=self.colors["panel_alt"])
         ttk.Label(summary, textvariable=self.measure_area_var, style="ResultText.TLabel").grid(row=1, column=0, sticky="w")
@@ -986,7 +1416,7 @@ class AgroModulesView(tk.Frame):
             row=4, column=0, sticky="w", pady=(10, 0)
         )
 
-        ttk.Label(controls, text="Координати точок", style="Hint.TLabel").grid(row=10, column=0, columnspan=2, sticky="w", pady=(6, 4))
+        ttk.Label(controls, text="Координати точок", style="Hint.TLabel").grid(row=12, column=0, columnspan=2, sticky="w", pady=(6, 4))
         self.measure_points_list = tk.Listbox(
             controls,
             height=8,
@@ -995,10 +1425,10 @@ class AgroModulesView(tk.Frame):
             font=("Segoe UI", 10),
             activestyle="none",
         )
-        self.measure_points_list.grid(row=11, column=0, columnspan=2, sticky="ew")
+        self.measure_points_list.grid(row=13, column=0, columnspan=2, sticky="ew")
 
         actions = ttk.Frame(controls, style="Panel.TFrame")
-        actions.grid(row=12, column=0, columnspan=2, sticky="ew", pady=(12, 0))
+        actions.grid(row=14, column=0, columnspan=2, sticky="ew", pady=(12, 0))
         actions.columnconfigure(0, weight=1)
         actions.columnconfigure(1, weight=1)
         ttk.Button(actions, text="Скасувати точку", style="Modern.TButton", command=self.undo_field_area_point).grid(
@@ -1012,7 +1442,7 @@ class AgroModulesView(tk.Frame):
             text="Підставити площу в поле",
             style="Modern.TButton",
             command=self.apply_measured_area_to_field,
-        ).grid(row=13, column=0, columnspan=2, sticky="ew", pady=(12, 0))
+        ).grid(row=15, column=0, columnspan=2, sticky="ew", pady=(12, 0))
 
         map_box = self._create_card(body)
         map_box.grid(row=0, column=1, sticky="nsew", padx=(10, 0))
@@ -1084,15 +1514,11 @@ class AgroModulesView(tk.Frame):
                     self.geocode_cache[cache_key] = coordinates
             if not coordinates:
                 raise ValueError("Локацію не знайдено")
-            self.field_area_map.set_position(coordinates[0], coordinates[1])
-            self.field_area_map.set_zoom(15)
-            self.entry_map_lat.delete(0, tk.END)
-            self.entry_map_lat.insert(0, f"{coordinates[0]:.6f}")
-            self.entry_map_lon.delete(0, tk.END)
-            self.entry_map_lon.insert(0, f"{coordinates[1]:.6f}")
-            self.entry_map_zoom.delete(0, tk.END)
-            self.entry_map_zoom.insert(0, "15")
-            self.measure_hint_var.set(f"Карта переміщена до: {query}")
+            self._clear_cadastral_marker()
+            self._clear_cadastral_outline()
+            self._set_field_area_view(coordinates[0], coordinates[1], 15, f"Карта переміщена до: {query}")
+            if not self.measure_points:
+                self._update_area_summary([], f"Карта переміщена до: {query}")
         except requests.HTTPError as exc:
             messagebox.showerror("Помилка", f"Сервіс пошуку адрес тимчасово недоступний:\n{exc}")
         except requests.RequestException as exc:
@@ -1100,19 +1526,222 @@ class AgroModulesView(tk.Frame):
         except Exception as exc:
             messagebox.showerror("Помилка", f"Не вдалося знайти місце:\n{exc}")
 
+    def _set_field_area_view(self, latitude: float, longitude: float, zoom: int, hint: str | None = None):
+        self.field_area_map.set_position(latitude, longitude)
+        self.field_area_map.set_zoom(max(1, min(19, zoom)))
+        self.entry_map_lat.delete(0, tk.END)
+        self.entry_map_lat.insert(0, f"{latitude:.6f}")
+        self.entry_map_lon.delete(0, tk.END)
+        self.entry_map_lon.insert(0, f"{longitude:.6f}")
+        self.entry_map_zoom.delete(0, tk.END)
+        self.entry_map_zoom.insert(0, str(max(1, min(19, zoom))))
+        if hint:
+            self.measure_hint_var.set(hint)
+
+    def _clear_cadastral_marker(self):
+        if self.cadastral_marker is not None:
+            self.cadastral_marker.delete()
+            self.cadastral_marker = None
+
+    def _clear_cadastral_outline(self):
+        for marker in self.cadastral_outline_markers:
+            if marker is not None:
+                marker.delete()
+        self.cadastral_outline_markers.clear()
+        self.cadastral_points.clear()
+
+        if self.cadastral_path is not None:
+            self.cadastral_path.delete()
+            self.cadastral_path = None
+        if self.cadastral_polygon is not None:
+            self.cadastral_polygon.delete()
+            self.cadastral_polygon = None
+
+    def _normalized_outline_points(self, points: list[tuple[float, float]]) -> list[tuple[float, float]]:
+        normalized = list(points)
+        if len(normalized) > 1 and normalized[0] == normalized[-1]:
+            normalized.pop()
+        return normalized
+
+    def _update_area_summary(self, points: list[tuple[float, float]], hint: str | None = None):
+        normalized_points = self._normalized_outline_points(points)
+        self.active_area_points = list(normalized_points)
+
+        area_ha = _polygon_area_m2(normalized_points) / 10000
+        perimeter_m = _path_length_m(normalized_points, closed=len(normalized_points) >= 3)
+        self.measure_area_var.set(f"Площа: {area_ha:.3f} га")
+        self.measure_perimeter_var.set(f"Периметр: {perimeter_m:.1f} м")
+        self.measure_points_var.set(f"Точки: {len(normalized_points)}")
+
+        self.measure_points_list.delete(0, tk.END)
+        for index, (latitude, longitude) in enumerate(normalized_points, start=1):
+            self.measure_points_list.insert(tk.END, f"{index}. {latitude:.6f}, {longitude:.6f}")
+
+        if hint is not None:
+            self.measure_hint_var.set(hint)
+        elif not normalized_points:
+            self.measure_hint_var.set("Лівою кнопкою миші додайте точки контуру поля на карті.")
+        elif len(normalized_points) < 3:
+            remaining = 3 - len(normalized_points)
+            point_word = "точку" if remaining == 1 else "точки"
+            self.measure_hint_var.set(f"Додайте ще {remaining} {point_word}. Після третьої точки з'явиться площа полігону.")
+        else:
+            self.measure_hint_var.set("Полігон побудовано. Можна додавати нові точки, скасовувати останню або переносити площу у вкладку поля.")
+
+    def _set_cadastral_marker(self, latitude: float, longitude: float, label: str):
+        self._clear_cadastral_marker()
+        self.cadastral_marker = self.field_area_map.set_marker(latitude, longitude, text=label)
+
+    def _draw_cadastral_outline(self, points: list[tuple[float, float]], cadastral_number: str):
+        self._clear_cadastral_outline()
+        normalized_points = self._normalized_outline_points(points)
+        if not normalized_points:
+            return
+
+        self.cadastral_points = list(normalized_points)
+        if len(normalized_points) >= 2:
+            self.cadastral_path = self.field_area_map.set_path(
+                normalized_points + [normalized_points[0]] if len(normalized_points) >= 3 else normalized_points,
+                color="#ef6c00",
+                width=4,
+            )
+        if len(normalized_points) >= 3:
+            self.cadastral_polygon = self.field_area_map.set_polygon(
+                normalized_points,
+                fill_color="#f6c28b",
+                outline_color="#ef6c00",
+                border_width=3,
+                name=f"cadastre_{cadastral_number}",
+            )
+
+        use_numbers = len(normalized_points) <= 12
+        for index, (latitude, longitude) in enumerate(normalized_points, start=1):
+            marker = self.field_area_map.set_marker(
+                latitude,
+                longitude,
+                text=str(index) if use_numbers else "",
+            )
+            self.cadastral_outline_markers.append(marker)
+
+    def search_cadastral_number_on_map(self, query: str | None = None):
+        if TkinterMapView is None or not hasattr(self, "field_area_map"):
+            messagebox.showwarning("Увага", "Карта недоступна, поки не встановлено tkintermapview.")
+            return
+
+        search_query = (query or self.entry_cadastral_search.get()).strip()
+        if not search_query:
+            messagebox.showwarning("Увага", "Введіть кадастровий номер для пошуку ділянки.")
+            return
+
+        try:
+            cache_key = search_query.casefold()
+            result = self.cadastral_cache.get(cache_key)
+            if result is None:
+                result = _lookup_cadastral_location(search_query)
+                if result is not None:
+                    self.cadastral_cache[cache_key] = result
+            if not result:
+                raise ValueError("Кадастровий номер не знайдено")
+
+            latitude = float(result["latitude"])
+            longitude = float(result["longitude"])
+            cadastral_number = str(result["cadastral_number"])
+            address = str(result["address"])
+            polygon_points = self.cadastral_polygon_cache.get(cache_key)
+            if polygon_points is None:
+                polygon_points = _lookup_cadastral_polygon(cadastral_number, latitude, longitude)
+                if polygon_points:
+                    self.cadastral_polygon_cache[cache_key] = polygon_points
+
+            self.entry_cadastral_search.delete(0, tk.END)
+            self.entry_cadastral_search.insert(0, cadastral_number)
+            self._set_field_area_view(
+                latitude,
+                longitude,
+                17,
+                f"Кадастрову ділянку {cadastral_number} знайдено. {address}",
+            )
+            if self.measure_markers or self.measure_points or self.measure_path is not None or self.measure_polygon is not None:
+                self.clear_field_area_points()
+            self._clear_cadastral_marker()
+            if polygon_points and len(polygon_points) >= 3:
+                self._draw_cadastral_outline(polygon_points, cadastral_number)
+                self._update_area_summary(
+                    polygon_points,
+                    f"Кадастрову ділянку {cadastral_number} знайдено. Площу і периметр пораховано за точками контуру. {address}",
+                )
+            else:
+                self._clear_cadastral_outline()
+                self._set_cadastral_marker(latitude, longitude, cadastral_number[-6:])
+                self._update_area_summary([], f"Кадастрову ділянку {cadastral_number} знайдено лише за центром. Контур недоступний. {address}")
+        except requests.HTTPError as exc:
+            messagebox.showerror("Помилка", f"Сервіс кадастрового пошуку тимчасово недоступний:\n{exc}")
+        except requests.RequestException as exc:
+            messagebox.showerror("Помилка", f"Не вдалося звернутися до кадастрової карти:\n{exc}")
+        except Exception as exc:
+            messagebox.showerror("Помилка", f"Не вдалося знайти кадастровий номер:\n{exc}")
+
+    def open_public_cadastral_map(self):
+        url = "https://kadastrova-karta.com/"
+
+        def _open():
+            try:
+                if os.name == "nt" and hasattr(os, "startfile"):
+                    os.startfile(url)
+                else:
+                    webbrowser.open(url, new=2)
+            except Exception as exc:
+                messagebox.showerror("Помилка", f"Не вдалося відкрити кадастрову карту у браузері:\n{exc}")
+
+        self.after(10, _open)
+
+    def show_field_form_cadastral_on_map(self):
+        cadastral_number = self.entry_field_cadastral.get().strip()
+        if not cadastral_number:
+            messagebox.showwarning("Увага", "Спочатку введіть кадастровий номер у формі поля.")
+            return
+
+        self.show_section("field_area")
+        self.entry_cadastral_search.delete(0, tk.END)
+        self.entry_cadastral_search.insert(0, cadastral_number)
+        self.search_cadastral_number_on_map(cadastral_number)
+
+    def open_selected_field_from_list(self, event=None):
+        if event is not None:
+            row_id = self.fields_tree.identify_row(event.y)
+            if row_id:
+                self.fields_tree.selection_set(row_id)
+                self.fields_tree.focus(row_id)
+            elif getattr(event, "keysym", "") != "Return":
+                return
+
+        self.show_selected_field_on_cadastral_map()
+
+    def show_selected_field_on_cadastral_map(self):
+        values = _selected_tree_values(self.fields_tree)
+        if not values:
+            messagebox.showwarning("Увага", "Оберіть поле у списку.")
+            return
+
+        cadastral_number = str(values[2]).strip()
+        if not cadastral_number or cadastral_number.lower() in {"none", "-"}:
+            messagebox.showwarning("Увага", "Для вибраного поля не вказано кадастровий номер.")
+            return
+
+        self.show_section("field_area")
+        self.entry_cadastral_search.delete(0, tk.END)
+        self.entry_cadastral_search.insert(0, cadastral_number)
+        self.search_cadastral_number_on_map(cadastral_number)
+
     def center_field_area_map(self):
         if TkinterMapView is None or not hasattr(self, "field_area_map"):
             return
 
-        self.field_area_map.set_position(49.0, 31.0)
-        self.field_area_map.set_zoom(6)
-        self.entry_map_lat.delete(0, tk.END)
-        self.entry_map_lat.insert(0, "49.0000")
-        self.entry_map_lon.delete(0, tk.END)
-        self.entry_map_lon.insert(0, "31.0000")
-        self.entry_map_zoom.delete(0, tk.END)
-        self.entry_map_zoom.insert(0, "6")
-        self.measure_hint_var.set("Карту повернуто до огляду України. Далі наблизьте потрібне поле.")
+        self._clear_cadastral_marker()
+        self._clear_cadastral_outline()
+        self._set_field_area_view(49.0, 31.0, 6, "Карту повернуто до огляду України. Далі наблизьте потрібне поле.")
+        if not self.measure_points:
+            self._update_area_summary([], "Карту повернуто до огляду України. Далі наблизьте потрібне поле.")
 
     def go_to_field_area_coordinates(self):
         if TkinterMapView is None or not hasattr(self, "field_area_map"):
@@ -1127,9 +1756,11 @@ class AgroModulesView(tk.Frame):
             messagebox.showerror("Помилка", "Перевірте широту, довготу та масштаб.")
             return
 
-        self.field_area_map.set_position(latitude, longitude)
-        self.field_area_map.set_zoom(max(1, min(19, zoom)))
-        self.measure_hint_var.set(f"Карта переміщена до координат {latitude:.5f}, {longitude:.5f}.")
+        self._clear_cadastral_marker()
+        self._clear_cadastral_outline()
+        self._set_field_area_view(latitude, longitude, zoom, f"Карта переміщена до координат {latitude:.5f}, {longitude:.5f}.")
+        if not self.measure_points:
+            self._update_area_summary([], f"Карта переміщена до координат {latitude:.5f}, {longitude:.5f}.")
 
     def add_field_area_point(self, coordinates_tuple):
         if TkinterMapView is None or not hasattr(self, "field_area_map"):
@@ -1190,27 +1821,10 @@ class AgroModulesView(tk.Frame):
                     name="field_area_polygon",
                 )
 
-        area_ha = _polygon_area_m2(self.measure_points) / 10000
-        perimeter_m = _path_length_m(self.measure_points, closed=len(self.measure_points) >= 3)
-        self.measure_area_var.set(f"Площа: {area_ha:.3f} га")
-        self.measure_perimeter_var.set(f"Периметр: {perimeter_m:.1f} м")
-        self.measure_points_var.set(f"Точки: {len(self.measure_points)}")
-
-        self.measure_points_list.delete(0, tk.END)
-        for index, (latitude, longitude) in enumerate(self.measure_points, start=1):
-            self.measure_points_list.insert(tk.END, f"{index}. {latitude:.6f}, {longitude:.6f}")
-
-        if not self.measure_points:
-            self.measure_hint_var.set("Лівою кнопкою миші додайте точки контуру поля на карті.")
-        elif len(self.measure_points) < 3:
-            remaining = 3 - len(self.measure_points)
-            point_word = "точку" if remaining == 1 else "точки"
-            self.measure_hint_var.set(f"Додайте ще {remaining} {point_word}. Після третьої точки з'явиться площа полігону.")
-        else:
-            self.measure_hint_var.set("Полігон побудовано. Можна додавати нові точки, скасовувати останню або переносити площу у вкладку поля.")
+        self._update_area_summary(self.measure_points)
 
     def apply_measured_area_to_field(self):
-        area_ha = _polygon_area_m2(self.measure_points) / 10000
+        area_ha = _polygon_area_m2(self.active_area_points) / 10000
         if area_ha <= 0:
             messagebox.showwarning("Увага", "Спочатку побудуйте контур щонайменше з трьох точок.")
             return
@@ -2142,7 +2756,7 @@ class AgroCalcApp:
         self._resize_after_id = None
         self._load_theme_palette(self.theme_name)
         self._configure_window()
-        self.root.configure(bg=self.colors["bg"])
+        self.root.configure(bg="#112634")
 
         self.style = ttk.Style(self.root)
         try:
@@ -2150,6 +2764,13 @@ class AgroCalcApp:
         except tk.TclError:
             pass
         self._configure_styles()
+        self.db_config = load_db_config()
+        self.current_user = None
+        self._build_auth_backdrop()
+        if not self._ensure_authenticated_session():
+            self.root.destroy()
+            raise SystemExit
+        self._clear_auth_backdrop()
 
         self.field_data = []
         self.prep_data = []
@@ -2169,11 +2790,130 @@ class AgroCalcApp:
             "agro_forecast": "forecast",
             "agro_finance": "finance",
         }
+        self.user_status_var = tk.StringVar(value=self._build_user_status())
+        self.db_status_var = tk.StringVar(value=self._build_db_status())
 
         self._build_ui()
         self._bind_events()
         self.refresh_reference_data()
         self.show_screen("dashboard")
+
+    def _build_auth_backdrop(self):
+        self.auth_backdrop = tk.Frame(self.root, bg="#112634")
+        self.auth_backdrop.place(relx=0, rely=0, relwidth=1, relheight=1)
+
+        canvas = tk.Canvas(self.auth_backdrop, bg="#112634", highlightthickness=0, bd=0)
+        canvas.pack(fill="both", expand=True)
+        width = self.root.winfo_width() or 1600
+        height = self.root.winfo_height() or 900
+        canvas.create_oval(-180, -120, 420, 420, fill="#1e4d68", outline="")
+        canvas.create_oval(width - 520, -160, width + 120, 320, fill="#183d53", outline="")
+        canvas.create_oval(width - 420, height - 260, width + 80, height + 120, fill="#1f6b55", outline="")
+
+    def _clear_auth_backdrop(self):
+        backdrop = getattr(self, "auth_backdrop", None)
+        if backdrop is not None and _widget_exists(backdrop):
+            backdrop.destroy()
+        self.root.configure(bg=self.colors["bg"])
+
+    def _ensure_authenticated_session(self) -> bool:
+        try:
+            if count_users() == 0 and not self._run_first_user_setup():
+                return False
+        except Exception as exc:
+            messagebox.showerror(
+                "Помилка авторизації",
+                f"Не вдалося підготувати користувачів у базі даних.\n\n{exc}",
+                parent=self.root,
+            )
+            return False
+
+        while True:
+            credentials = CredentialsDialog(
+                self.root,
+                colors=self.colors,
+                title="Вхід до AgroCalc",
+                subtitle="Увійдіть, щоб працювати зі спільною онлайн-базою AgroCalc.",
+                submit_text="Увійти",
+            ).show()
+            if credentials is None:
+                return False
+
+            try:
+                user = authenticate_user(credentials["username"], credentials["password"])
+            except Exception as exc:
+                messagebox.showerror(
+                    "Помилка входу",
+                    f"Не вдалося перевірити логін і пароль у базі даних.\n\n{exc}",
+                    parent=self.root,
+                )
+                return False
+
+            if user:
+                self.current_user = user
+                return True
+
+            messagebox.showerror(
+                "Помилка входу",
+                "Невірний логін або пароль.",
+                parent=self.root,
+            )
+
+    def _run_first_user_setup(self) -> bool:
+        while True:
+            credentials = CredentialsDialog(
+                self.root,
+                colors=self.colors,
+                title="Створення першого адміністратора",
+                subtitle="У базі ще немає користувачів. Створіть першого адміністратора для запуску системи.",
+                submit_text="Створити",
+                include_full_name=True,
+                include_confirm_password=True,
+            ).show()
+            if credentials is None:
+                return False
+
+            try:
+                create_user(
+                    credentials["username"],
+                    credentials["password"],
+                    full_name=credentials["full_name"],
+                    is_active=True,
+                )
+            except Exception as exc:
+                messagebox.showerror(
+                    "Помилка створення користувача",
+                    f"Не вдалося створити першого адміністратора.\n\n{exc}",
+                    parent=self.root,
+                )
+                continue
+
+            messagebox.showinfo(
+                "Готово",
+                "Першого адміністратора створено. Тепер увійдіть під цими даними.",
+                parent=self.root,
+            )
+            return True
+
+    def _build_user_status(self) -> str:
+        if not self.current_user:
+            return "Користувач: не авторизовано"
+        full_name = (self.current_user.get("full_name") or "").strip()
+        username = self.current_user.get("username") or "-"
+        if full_name:
+            return f"Користувач: {full_name} ({username})"
+        return f"Користувач: {username}"
+
+    def _build_db_status(self) -> str:
+        host = self.db_config.get("host", "-")
+        database_name = self.db_config.get("database", "-")
+        if self.db_config.get("ssl_ca"):
+            transport = "TLS увімкнено"
+        elif self.db_config.get("ssl_disabled"):
+            transport = "TLS вимкнено"
+        else:
+            transport = "TLS не задано"
+        return f"MySQL: {host} / {database_name} / {transport}"
 
     def _load_theme_palette(self, theme_name: str):
         self.theme_name = theme_name if theme_name in THEME_PRESETS else "light"
@@ -2307,14 +3047,31 @@ class AgroCalcApp:
 
         self.header = tk.Frame(self.main, bg=self.colors["bg"], padx=24, pady=20)
         self.header.grid(row=0, column=0, sticky="ew")
-        tk.Label(self.header, text="AgroCalc", bg=self.colors["bg"], fg=self.colors["text"], font=("Segoe UI", 28, "bold")).pack(anchor="w")
+        self.header.columnconfigure(0, weight=1)
+        title_box = tk.Frame(self.header, bg=self.colors["bg"])
+        title_box.grid(row=0, column=0, sticky="w")
+        tk.Label(title_box, text="AgroCalc", bg=self.colors["bg"], fg=self.colors["text"], font=("Segoe UI", 28, "bold")).pack(anchor="w")
         tk.Label(
-            self.header,
+            title_box,
             text="Зрозуміле головне меню для розрахунків, історії, довідників і агро-модулів.",
             bg=self.colors["bg"],
             fg=self.colors["muted"],
             font=("Segoe UI", 11),
         ).pack(anchor="w", pady=(6, 0))
+
+        status_box = tk.Frame(
+            self.header,
+            bg=self.colors["panel"],
+            bd=1,
+            relief="solid",
+            highlightthickness=1,
+            highlightbackground=self.colors["border"],
+            padx=16,
+            pady=12,
+        )
+        status_box.grid(row=0, column=1, sticky="e")
+        tk.Label(status_box, textvariable=self.user_status_var, bg=self.colors["panel"], fg=self.colors["text"], font=("Segoe UI", 10, "bold")).pack(anchor="e")
+        tk.Label(status_box, textvariable=self.db_status_var, bg=self.colors["panel"], fg=self.colors["muted"], font=("Segoe UI", 9)).pack(anchor="e", pady=(6, 0))
 
         self.content = tk.Frame(self.main, bg=self.colors["bg"], padx=24, pady=0)
         self.content.grid(row=1, column=0, sticky="nsew")
@@ -2949,6 +3706,30 @@ class AgroCalcApp:
         self.settings_buttons = buttons
         ttk.Button(buttons, text="Світла тема", style="Secondary.TButton", command=lambda: self.apply_theme("light")).grid(row=0, column=0, padx=(0, 8), pady=(0, 8))
         ttk.Button(buttons, text="Темна тема", style="Primary.TButton", command=lambda: self.apply_theme("dark")).grid(row=0, column=1, pady=(0, 8))
+
+        auth_panel = tk.Frame(
+            body,
+            bg=self.colors["panel2"],
+            bd=1,
+            relief="solid",
+            highlightthickness=1,
+            highlightbackground=self.colors["border"],
+            padx=16,
+            pady=14,
+        )
+        auth_panel.grid(row=3, column=0, sticky="ew", pady=(18, 0))
+        tk.Label(auth_panel, text="Авторизація та онлайн-БД", bg=self.colors["panel2"], fg=self.colors["text"], font=("Segoe UI", 15, "bold")).pack(anchor="w")
+        tk.Label(auth_panel, textvariable=self.user_status_var, bg=self.colors["panel2"], fg=self.colors["text"], font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(10, 0))
+        tk.Label(auth_panel, textvariable=self.db_status_var, bg=self.colors["panel2"], fg=self.colors["muted"], font=("Segoe UI", 10), justify="left", wraplength=760).pack(anchor="w", pady=(6, 0))
+        tk.Label(
+            auth_panel,
+            text="Паролі не зберігаються у відкритому вигляді: застосунок надсилає пароль лише для перевірки.",
+            bg=self.colors["panel2"],
+            fg=self.colors["muted"],
+            font=("Segoe UI", 10),
+            justify="left",
+            wraplength=760,
+        ).pack(anchor="w", pady=(10, 0))
 
     def _on_root_configure(self, event):
         if event.widget is not self.root:
