@@ -11,6 +11,7 @@ _POOL = None
 _POOL_KEY = None
 _POOL_NAME = "agrocalc_pool"
 _POOL_SIZE = int(os.getenv("AGRO_DB_POOL_SIZE", "6"))
+USER_ROLES = {"manager", "accountant", "worker"}
 
 
 def _env_flag(name: str, default: bool = False) -> bool:
@@ -129,6 +130,13 @@ def _ensure_column(conn, table_name: str, column_name: str, definition: str):
         conn.commit()
     finally:
         cursor.close()
+
+
+def _normalize_role(role: str | None) -> str:
+    normalized_role = (role or "worker").strip().lower()
+    if normalized_role not in USER_ROLES:
+        raise ValueError("Невідома роль користувача.")
+    return normalized_role
 
 
 # ---------------------------------------------------------------------------
@@ -305,6 +313,7 @@ def init_database():
                 user_id INT AUTO_INCREMENT PRIMARY KEY,
                 username VARCHAR(191) NOT NULL UNIQUE,
                 full_name VARCHAR(255) NULL,
+                role VARCHAR(32) NOT NULL DEFAULT 'worker',
                 password_salt VARCHAR(255) NOT NULL,
                 password_hash VARCHAR(255) NOT NULL,
                 is_active TINYINT(1) NOT NULL DEFAULT 1,
@@ -314,6 +323,8 @@ def init_database():
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
             """
         )
+        _ensure_column(conn, "users", "role", "VARCHAR(32) NOT NULL DEFAULT 'worker'")
+        cursor.execute("UPDATE users SET role = 'manager' WHERE role IS NULL OR role = ''")
         conn.commit()
     finally:
         cursor.close()
@@ -330,6 +341,7 @@ def get_user_by_username(username: str):
             user_id,
             username,
             full_name,
+            role,
             password_salt,
             password_hash,
             is_active,
@@ -356,19 +368,45 @@ def count_users() -> int:
     return int(rows[0]["total"]) if rows else 0
 
 
-def create_user(username: str, password: str, full_name: str | None = None, is_active: bool = True):
+def get_all_users():
+    return _execute(
+        """
+        SELECT user_id, username, full_name, role, is_active, created_at, last_login_at
+        FROM users
+        ORDER BY username
+        """,
+        fetch=True,
+        dictionary=True,
+    )
+
+
+def create_user(
+    username: str,
+    password: str,
+    full_name: str | None = None,
+    is_active: bool = True,
+    role: str = "worker",
+):
     normalized_username = normalize_username(username)
     if not normalized_username:
         raise ValueError("Логін не може бути порожнім.")
 
+    normalized_role = _normalize_role(role)
     salt_b64, password_hash_b64 = hash_password(password)
     cleaned_full_name = (full_name or "").strip() or None
     return _execute(
         """
-        INSERT INTO users (username, full_name, password_salt, password_hash, is_active)
-        VALUES (%s, %s, %s, %s, %s)
+        INSERT INTO users (username, full_name, role, password_salt, password_hash, is_active)
+        VALUES (%s, %s, %s, %s, %s, %s)
         """,
-        (normalized_username, cleaned_full_name, salt_b64, password_hash_b64, 1 if is_active else 0),
+        (
+            normalized_username,
+            cleaned_full_name,
+            normalized_role,
+            salt_b64,
+            password_hash_b64,
+            1 if is_active else 0,
+        ),
     )
 
 
@@ -381,7 +419,7 @@ def ensure_bootstrap_admin():
         return None
 
     try:
-        return create_user(username, password, full_name=full_name, is_active=True)
+        return create_user(username, password, full_name=full_name, is_active=True, role="manager")
     except IntegrityError:
         return None
 

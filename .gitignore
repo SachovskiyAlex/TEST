@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+
+build/
+dist/
+*.spec
+
+agrocalc.env
+config.json
+
+.env
+.venv/
+venv/
+
+*.log

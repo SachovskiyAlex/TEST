@@ -29,6 +29,23 @@ def _app_dir() -> Path:
     return Path(__file__).resolve().parent
 
 
+def _config_dirs() -> list[Path]:
+    app_dir = _app_dir()
+    dirs = [app_dir, Path.cwd()]
+
+    if not getattr(sys, "frozen", False) and app_dir.name == "src":
+        dirs.append(app_dir.parent)
+
+    unique_dirs: list[Path] = []
+    seen: set[str] = set()
+    for directory in dirs:
+        key = str(directory.resolve()) if directory.exists() else str(directory)
+        if key not in seen:
+            seen.add(key)
+            unique_dirs.append(directory)
+    return unique_dirs
+
+
 def _candidate_files() -> list[Path]:
     candidates: list[Path] = []
 
@@ -36,12 +53,9 @@ def _candidate_files() -> list[Path]:
     if explicit_config:
         candidates.append(Path(explicit_config).expanduser())
 
-    app_dir = _app_dir()
-    cwd = Path.cwd()
     for filename in ("agrocalc.env", "config.json"):
-        candidates.append(app_dir / filename)
-        if cwd != app_dir:
-            candidates.append(cwd / filename)
+        for directory in _config_dirs():
+            candidates.append(directory / filename)
 
     unique_candidates: list[Path] = []
     seen: set[str] = set()

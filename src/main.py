@@ -31,6 +31,7 @@ from database import (
     authenticate_user,
     count_users,
     create_user,
+    get_all_users,
     init_database,
     load_db_config,
     додати_господарство,
@@ -510,6 +511,56 @@ def _theme_colors(theme_name: str, section: str) -> dict[str, str]:
     return dict(THEME_PRESETS[theme_key][section])
 
 
+ROLE_LABELS = {
+    "manager": "Керівник",
+    "accountant": "Бухгалтер",
+    "worker": "Працівник",
+}
+
+ROLE_OPTIONS = [
+    ("manager", "Керівник"),
+    ("accountant", "Бухгалтер"),
+    ("worker", "Працівник"),
+]
+
+ROLE_SCREEN_ACCESS = {
+    "manager": {
+        "dashboard",
+        "agro_refs",
+        "agro_field_area",
+        "calculator",
+        "agro_dirs",
+        "agro_norms",
+        "agro_forecast",
+        "agro_finance",
+        "history",
+        "settings",
+    },
+    "accountant": {
+        "dashboard",
+        "calculator",
+        "agro_dirs",
+        "agro_norms",
+        "agro_forecast",
+        "agro_finance",
+        "history",
+        "settings",
+    },
+    "worker": {
+        "dashboard",
+        "agro_refs",
+        "agro_field_area",
+        "calculator",
+        "history",
+        "settings",
+    },
+}
+
+
+def _role_label(role: str | None) -> str:
+    return ROLE_LABELS.get((role or "worker").strip().lower(), "Працівник")
+
+
 class CredentialsDialog(tk.Toplevel):
     def __init__(
         self,
@@ -521,12 +572,14 @@ class CredentialsDialog(tk.Toplevel):
         submit_text: str,
         include_full_name: bool = False,
         include_confirm_password: bool = False,
+        include_role: bool = False,
     ):
         super().__init__(parent)
         self.result = None
         self.colors = colors
         self.include_full_name = include_full_name
         self.include_confirm_password = include_confirm_password
+        self.include_role = include_role
 
         self.title(title)
         self.resizable(False, False)
@@ -536,6 +589,8 @@ class CredentialsDialog(tk.Toplevel):
 
         dialog_width = 980
         dialog_height = 500 if not include_full_name else 540
+        if include_role:
+            dialog_height += 72
         self.geometry(f"{dialog_width}x{dialog_height}")
 
         shell = tk.Frame(
@@ -659,6 +714,20 @@ class CredentialsDialog(tk.Toplevel):
             row += 1
 
         row += 1
+        self.role_var = tk.StringVar(value=ROLE_OPTIONS[-1][1])
+        self.role_value_by_label = {label: value for value, label in ROLE_OPTIONS}
+        if include_role:
+            tk.Label(form_card, text="Роль", bg="#f6f8fb", fg=self.colors["text"], font=("Segoe UI", 10, "bold")).grid(row=row, column=0, sticky="w")
+            self.combo_role = ttk.Combobox(
+                form_card,
+                textvariable=self.role_var,
+                values=[label for _, label in ROLE_OPTIONS],
+                state="readonly",
+                width=34,
+            )
+            self.combo_role.grid(row=row + 1, column=0, sticky="ew", pady=(8, 14), ipady=6)
+            row += 2
+
         tk.Label(form_card, text="Логін", bg="#f6f8fb", fg=self.colors["text"], font=("Segoe UI", 10, "bold")).grid(row=row, column=0, sticky="w")
         self.entry_username = ttk.Entry(form_card, width=34)
         self.entry_username.grid(row=row + 1, column=0, sticky="ew", pady=(8, 14), ipady=6)
@@ -745,6 +814,7 @@ class CredentialsDialog(tk.Toplevel):
             "username": username,
             "password": password,
             "full_name": full_name,
+            "role": self.role_value_by_label.get(self.role_var.get(), "worker"),
         }
         self.destroy()
 
@@ -2879,6 +2949,7 @@ class AgroCalcApp:
                     credentials["password"],
                     full_name=credentials["full_name"],
                     is_active=True,
+                    role="manager",
                 )
             except Exception as exc:
                 messagebox.showerror(
@@ -2900,9 +2971,10 @@ class AgroCalcApp:
             return "Користувач: не авторизовано"
         full_name = (self.current_user.get("full_name") or "").strip()
         username = self.current_user.get("username") or "-"
+        role_label = _role_label(self.current_user.get("role"))
         if full_name:
-            return f"Користувач: {full_name} ({username})"
-        return f"Користувач: {username}"
+            return f"Користувач: {full_name} ({username}) | Роль: {role_label}"
+        return f"Користувач: {username} | Роль: {role_label}"
 
     def _build_db_status(self) -> str:
         host = self.db_config.get("host", "-")
@@ -2914,6 +2986,33 @@ class AgroCalcApp:
         else:
             transport = "TLS не задано"
         return f"MySQL: {host} / {database_name} / {transport}"
+
+    def _current_role(self) -> str:
+        role = (self.current_user or {}).get("role") or "worker"
+        return role if role in ROLE_SCREEN_ACCESS else "worker"
+
+    def _allowed_screens(self) -> set[str]:
+        return ROLE_SCREEN_ACCESS[self._current_role()]
+
+    def _can_access_screen(self, screen_name: str) -> bool:
+        return screen_name in self._allowed_screens()
+
+    def _first_allowed_screen(self) -> str:
+        for screen_name in (
+            "dashboard",
+            "agro_refs",
+            "agro_field_area",
+            "calculator",
+            "agro_dirs",
+            "agro_norms",
+            "agro_forecast",
+            "agro_finance",
+            "history",
+            "settings",
+        ):
+            if self._can_access_screen(screen_name):
+                return screen_name
+        return "settings"
 
     def _load_theme_palette(self, theme_name: str):
         self.theme_name = theme_name if theme_name in THEME_PRESETS else "light"
@@ -3111,6 +3210,8 @@ class AgroCalcApp:
             ("history", "Історія"),
         ]
         for key, text in nav_items:
+            if not self._can_access_screen(key):
+                continue
             button = tk.Button(
                 self.sidebar,
                 text=text,
@@ -3170,7 +3271,8 @@ class AgroCalcApp:
         else:
             padx = 8
         card.grid(row=row, column=column, sticky="nsew", padx=padx, pady=(0, 16))
-        tk.Label(card, text=title, bg=self.colors["panel"], fg=self.colors["muted"], font=("Segoe UI", 10, "bold")).pack(anchor="w")
+        title_options = {"textvariable": title} if isinstance(title, tk.StringVar) else {"text": title}
+        tk.Label(card, bg=self.colors["panel"], fg=self.colors["muted"], font=("Segoe UI", 10, "bold"), **title_options).pack(anchor="w")
         tk.Label(card, textvariable=value_var, bg=self.colors["panel"], fg=accent, font=("Segoe UI", 24, "bold")).pack(anchor="w", pady=(14, 8))
         tk.Label(card, textvariable=note_var, bg=self.colors["panel"], fg=self.colors["text"], font=("Segoe UI", 10), justify="left", wraplength=220).pack(anchor="w")
         return card
@@ -3265,15 +3367,16 @@ class AgroCalcApp:
             canvas.create_text((x0 + x1) / 2, y0 - 12, text=f"{value:.0f}", fill=self.colors["text"], font=("Segoe UI", 9, "bold"))
             canvas.create_text((x0 + x1) / 2, y1 + 18, text=label, fill=self.colors["muted"], font=("Segoe UI", 9))
 
-    def _draw_dashboard_activity_chart(self, history_rows, norm_rows, forecasts, financials):
+    def _draw_dashboard_activity_chart(self, history_rows, norm_rows, forecasts, financials, include_finance: bool = True):
         canvas = self.dashboard_mix_canvas
         canvas.delete("all")
         items = [
             ("Обприскування", len(history_rows), self.colors["accent2"]),
             ("Норми", len(norm_rows), self.colors["accent"]),
             ("Прогнози", len(forecasts), self.colors["accent_warm"]),
-            ("Фінанси", len(financials), self.colors["danger"]),
         ]
+        if include_finance:
+            items.append(("Фінанси", len(financials), self.colors["danger"]))
         if not any(value for _, value, _ in items):
             self._draw_empty_chart(canvas, "Поки що немає збережених записів")
             return
@@ -3294,7 +3397,7 @@ class AgroCalcApp:
             canvas.create_rectangle(bar_left, y, bar_left + fill_width, y + 18, fill=color, outline="")
             canvas.create_text(bar_right + 8, y + 9, text=str(value), fill=self.colors["muted"], font=("Segoe UI", 10, "bold"), anchor="w")
 
-    def _draw_dashboard_donut(self, completed, total):
+    def _draw_dashboard_donut(self, completed, total, center_label: str = "готово", footer_text: str | None = None):
         if not hasattr(self, "dashboard_donut_canvas"):
             return
 
@@ -3329,11 +3432,11 @@ class AgroCalcApp:
             )
 
         canvas.create_text(center_x, center_y - 8, text=f"{percent:.0f}%", fill=self.colors["text"], font=("Segoe UI", 24, "bold"))
-        canvas.create_text(center_x, center_y + 18, text="готово", fill=self.colors["muted"], font=("Segoe UI", 10, "bold"))
+        canvas.create_text(center_x, center_y + 18, text=center_label, fill=self.colors["muted"], font=("Segoe UI", 10, "bold"))
         canvas.create_text(
             center_x,
             height - 18,
-            text=f"{completed} з {total} прогнозів мають фінансовий розрахунок" if total else "Ще немає прогнозів для розрахунку",
+            text=footer_text or (f"{completed} з {total} прогнозів мають фінансовий розрахунок" if total else "Ще немає прогнозів для розрахунку"),
             fill=self.colors["muted"],
             font=("Segoe UI", 9),
         )
@@ -3408,6 +3511,12 @@ class AgroCalcApp:
                 self.dashboard_status_var.set(f"Не вдалося завантажити статистику: {exc}")
             return
 
+        can_view_finances = self._can_access_screen("agro_finance")
+        if not can_view_finances:
+            financials = []
+        visible_norm_rows = norm_rows if self._can_access_screen("agro_norms") else []
+        visible_forecasts = forecasts if self._can_access_screen("agro_forecast") else []
+
         total_area = sum(_safe_float(row.get("area_ha")) for row in fields)
         avg_yield = sum(_safe_float(row.get("yield_predicted")) for row in forecasts) / len(forecasts) if forecasts else 0.0
         avg_roi = sum(_safe_float(row.get("roi_percent")) for row in financials) / len(financials) if financials else 0.0
@@ -3422,43 +3531,64 @@ class AgroCalcApp:
         self.dashboard_metric_notes["forecast"].set(
             f"Середній прогноз: {avg_yield:.1f} ц/га" if forecasts else "Додайте прогноз, щоб побачити динаміку урожайності"
         )
-        self.dashboard_metric_values["roi"].set(f"{avg_roi:.1f}%")
-        self.dashboard_metric_notes["roi"].set(
-            f"Потенційний прибуток: {total_profit:,.0f} грн".replace(",", " ") if financials else "Фінансові розрахунки ще не збережені"
-        )
+        if can_view_finances:
+            self.dashboard_metric_titles["forecast"].set("Прогнози")
+            self.dashboard_metric_titles["roi"].set("Середній ROI")
+            self.dashboard_metric_values["roi"].set(f"{avg_roi:.1f}%")
+            self.dashboard_metric_notes["roi"].set(
+                f"Потенційний прибуток: {total_profit:,.0f} грн".replace(",", " ") if financials else "Фінансові розрахунки ще не збережені"
+            )
+        else:
+            self.dashboard_metric_titles["forecast"].set("Обробки")
+            self.dashboard_metric_titles["roi"].set("Записи історії")
+            self.dashboard_metric_values["forecast"].set(str(len(history_rows)))
+            self.dashboard_metric_notes["forecast"].set("Збережені робочі обробки")
+            self.dashboard_metric_values["roi"].set(str(len(history_rows)))
+            self.dashboard_metric_notes["roi"].set("Збережених робочих записів")
 
         self._draw_dashboard_area_chart(fields)
-        if financials:
+        if can_view_finances and financials:
             self.dashboard_mix_title_var.set("Середні фінансові показники на гектар")
             self.dashboard_mix_note_var.set("Порівняння середніх витрат, доходу та прибутку зі збережених фінрозрахунків")
             self._draw_dashboard_finance_chart(financials)
         else:
             self.dashboard_mix_title_var.set("Активність по модулях")
-            self.dashboard_mix_note_var.set("Кількість збережених записів у кожному розділі")
-            self._draw_dashboard_activity_chart(history_rows, norm_rows, forecasts, financials)
+            self.dashboard_mix_note_var.set("Кількість збережених записів у доступних робочих розділах")
+            self._draw_dashboard_activity_chart(history_rows, visible_norm_rows, visible_forecasts, financials, include_finance=can_view_finances)
 
         insights = []
         if fields:
             largest_field = max(fields, key=lambda row: _safe_float(row.get("area_ha")))
             insights.append(f"Найбільше поле: {largest_field.get('name') or 'Без назви'} ({_safe_float(largest_field.get('area_ha')):.1f} га)")
-        if financials:
+        if can_view_finances and financials:
             best_finance = max(financials, key=lambda row: _safe_float(row.get("roi_percent")))
             insights.append(f"Найкращий ROI: {_safe_float(best_finance.get('roi_percent')):.1f}% для {best_finance.get('crop_name') or 'культури'}")
-        elif forecasts:
-            best_forecast = max(forecasts, key=lambda row: _safe_float(row.get("yield_predicted")))
+        elif visible_forecasts:
+            best_forecast = max(visible_forecasts, key=lambda row: _safe_float(row.get("yield_predicted")))
             insights.append(
                 f"Найвищий прогноз: {_safe_float(best_forecast.get('yield_predicted')):.1f} ц/га на полі {best_forecast.get('field_name') or 'без назви'}"
             )
         if not insights:
-            insights.append("Почніть з додавання полів, прогнозів або фінансових розрахунків, і тут з'явиться короткий зріз господарства.")
+            insights.append("Почніть з додавання полів або робочих записів, і тут з'явиться короткий зріз господарства.")
         self.dashboard_status_var.set("  •  ".join(insights))
-        self.dashboard_donut_title_var.set("Фінансове покриття прогнозів")
-        self.dashboard_donut_note_var.set(
-            "Показує, яка частка збережених прогнозів уже доведена до фінансового аналізу."
-            if forecasts
-            else "Додайте прогноз урожайності, щоб тут з'явився індикатор готовності."
-        )
-        self._draw_dashboard_donut(finance_coverage, len(forecasts))
+        if can_view_finances:
+            self.dashboard_donut_title_var.set("Фінансове покриття прогнозів")
+            self.dashboard_donut_note_var.set(
+                "Показує, яка частка збережених прогнозів уже доведена до фінансового аналізу."
+                if forecasts
+                else "Додайте прогноз урожайності, щоб тут з'явився індикатор готовності."
+            )
+            self._draw_dashboard_donut(finance_coverage, len(forecasts))
+        else:
+            fields_with_area = sum(1 for row in fields if _safe_float(row.get("area_ha")) > 0)
+            self.dashboard_donut_title_var.set("Заповнення полів")
+            self.dashboard_donut_note_var.set("Показує, скільки полів мають внесену площу для робочих розрахунків.")
+            self._draw_dashboard_donut(
+                fields_with_area,
+                len(fields),
+                center_label="заповнено",
+                footer_text=f"{fields_with_area} з {len(fields)} полів мають площу" if fields else "Ще немає доданих полів",
+            )
 
     def _build_dashboard(self):
         self.dashboard = tk.Frame(self.content, bg=self.colors["bg"])
@@ -3493,6 +3623,12 @@ class AgroCalcApp:
             "forecast": tk.StringVar(value="0"),
             "roi": tk.StringVar(value="0.0%"),
         }
+        self.dashboard_metric_titles = {
+            "farms": tk.StringVar(value="Господарства"),
+            "fields": tk.StringVar(value="Поля"),
+            "forecast": tk.StringVar(value="Прогнози"),
+            "roi": tk.StringVar(value="Середній ROI"),
+        }
         self.dashboard_metric_notes = {
             "farms": tk.StringVar(value=""),
             "fields": tk.StringVar(value=""),
@@ -3501,10 +3637,10 @@ class AgroCalcApp:
         }
 
         self.dashboard_metric_cards = [
-            self._metric_card(self.dashboard_content, "Господарства", self.dashboard_metric_values["farms"], self.dashboard_metric_notes["farms"], self.colors["accent"], 1, 0),
-            self._metric_card(self.dashboard_content, "Поля", self.dashboard_metric_values["fields"], self.dashboard_metric_notes["fields"], self.colors["accent2"], 1, 1),
-            self._metric_card(self.dashboard_content, "Прогнози", self.dashboard_metric_values["forecast"], self.dashboard_metric_notes["forecast"], self.colors["accent_warm"], 1, 2),
-            self._metric_card(self.dashboard_content, "Середній ROI", self.dashboard_metric_values["roi"], self.dashboard_metric_notes["roi"], self.colors["danger"], 1, 3),
+            self._metric_card(self.dashboard_content, self.dashboard_metric_titles["farms"], self.dashboard_metric_values["farms"], self.dashboard_metric_notes["farms"], self.colors["accent"], 1, 0),
+            self._metric_card(self.dashboard_content, self.dashboard_metric_titles["fields"], self.dashboard_metric_values["fields"], self.dashboard_metric_notes["fields"], self.colors["accent2"], 1, 1),
+            self._metric_card(self.dashboard_content, self.dashboard_metric_titles["forecast"], self.dashboard_metric_values["forecast"], self.dashboard_metric_notes["forecast"], self.colors["accent_warm"], 1, 2),
+            self._metric_card(self.dashboard_content, self.dashboard_metric_titles["roi"], self.dashboard_metric_values["roi"], self.dashboard_metric_notes["roi"], self.colors["danger"], 1, 3),
         ]
 
         area_panel = self._panel(self.dashboard_content, row=2, column=0, columnspan=2, sticky="nsew", pady=(0, 16), padx=(0, 8))
@@ -3730,6 +3866,93 @@ class AgroCalcApp:
             justify="left",
             wraplength=760,
         ).pack(anchor="w", pady=(10, 0))
+
+        if self._current_role() == "manager":
+            users_panel = tk.Frame(
+                body,
+                bg=self.colors["panel2"],
+                bd=1,
+                relief="solid",
+                highlightthickness=1,
+                highlightbackground=self.colors["border"],
+                padx=16,
+                pady=14,
+            )
+            users_panel.grid(row=4, column=0, sticky="ew", pady=(18, 0))
+            tk.Label(users_panel, text="Користувачі та ролі", bg=self.colors["panel2"], fg=self.colors["text"], font=("Segoe UI", 15, "bold")).pack(anchor="w")
+            tk.Label(
+                users_panel,
+                text="Керівник бачить усі модулі, бухгалтер працює з фінансовими розрахунками, працівник має робочі модулі без фінансів.",
+                bg=self.colors["panel2"],
+                fg=self.colors["muted"],
+                font=("Segoe UI", 10),
+                justify="left",
+                wraplength=760,
+            ).pack(anchor="w", pady=(8, 10))
+            ttk.Button(users_panel, text="Додати користувача", style="Primary.TButton", command=self.create_user_from_settings).pack(anchor="w")
+            self.users_list_var = tk.StringVar(value="")
+            tk.Label(
+                users_panel,
+                textvariable=self.users_list_var,
+                bg=self.colors["panel2"],
+                fg=self.colors["text"],
+                font=("Segoe UI", 10),
+                justify="left",
+                wraplength=760,
+            ).pack(anchor="w", pady=(12, 0))
+            self.refresh_users_list()
+
+    def refresh_users_list(self):
+        if not hasattr(self, "users_list_var"):
+            return
+        try:
+            users = get_all_users()
+        except Exception as exc:
+            self.users_list_var.set(f"Не вдалося завантажити користувачів: {exc}")
+            return
+
+        lines = []
+        for user in users:
+            status = "активний" if user.get("is_active") else "вимкнений"
+            full_name = (user.get("full_name") or "").strip()
+            label = f"{user.get('username')} - {_role_label(user.get('role'))} - {status}"
+            if full_name:
+                label = f"{full_name} ({label})"
+            lines.append(label)
+        self.users_list_var.set("\n".join(lines) if lines else "Користувачів ще немає.")
+
+    def create_user_from_settings(self):
+        if self._current_role() != "manager":
+            messagebox.showwarning("Доступ обмежено", "Створювати користувачів може тільки керівник.", parent=self.root)
+            return
+
+        credentials = CredentialsDialog(
+            self.root,
+            colors=self.colors,
+            title="Новий користувач",
+            subtitle="Створіть обліковий запис і виберіть роль для доступу до потрібних модулів.",
+            submit_text="Створити",
+            include_full_name=True,
+            include_confirm_password=True,
+            include_role=True,
+        ).show()
+        if credentials is None:
+            return
+
+        try:
+            create_user(
+                credentials["username"],
+                credentials["password"],
+                full_name=credentials["full_name"],
+                is_active=True,
+                role=credentials["role"],
+            )
+        except Exception as exc:
+            messagebox.showerror("Помилка створення користувача", f"Не вдалося створити користувача.\n\n{exc}", parent=self.root)
+            return
+
+        self.refresh_users_list()
+        messagebox.showinfo("Готово", "Користувача створено.", parent=self.root)
 
     def _on_root_configure(self, event):
         if event.widget is not self.root:
@@ -4046,6 +4269,13 @@ class AgroCalcApp:
         self.show_screen(reverse_map[section_name])
 
     def show_screen(self, name):
+        if not self._can_access_screen(name):
+            messagebox.showwarning(
+                "Доступ обмежено",
+                "Вашій ролі не надано доступ до цього модуля.",
+                parent=self.root,
+            )
+            name = self._first_allowed_screen()
         self.current_screen = name
         for frame in (self.dashboard, self.calculator, self.history, self.agro, self.settings):
             if _widget_exists(frame):
@@ -4055,12 +4285,13 @@ class AgroCalcApp:
             self.agro_view.refresh_all()
             self.agro_view.show_section(self.agro_screen_map[name])
         else:
-            {
+            screen_frames = {
                 "dashboard": self.dashboard,
                 "calculator": self.calculator,
                 "history": self.history,
                 "settings": self.settings,
-            }[name].grid()
+            }
+            screen_frames[name].grid()
 
         for key, button in self.nav_buttons.items():
             button.configure(bg=self.colors["side_active"] if key == name else self.colors["side"])
